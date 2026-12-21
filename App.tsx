@@ -21,7 +21,9 @@ import { startAppIcon } from "./src/state/appIcon";
 import { startAppMenu } from "./src/state/appMenu";
 import { demoMode, startDemo } from "./src/state/demo";
 import { toasts } from "./src/state/toasts";
-import { mainWindow, overlay, ownWindowControls, windowFocused } from "./src/state/ui";
+import { mainWindow, overlay, ownWindowControls, windowFocused, workspaceView } from "./src/state/ui";
+import { startMusic } from "./src/music/store";
+import { MusicWorkspace } from "./src/music/MusicWorkspace";
 import { color, glassBackdrop, glassGround, glassOn, windowMaterial } from "./src/ui";
 import { Toolbar } from "./src/workspace/Toolbar";
 import { EmptyState, PaneArea } from "./src/workspace/Panes";
@@ -43,8 +45,9 @@ const layoutMode = computed<"left" | "right" | "above" | "below">(() => {
 });
 
 /** macOS: the hidden title bar's height (with the sidebar, the panes'
- * headers are the top edge: 8 + 32 pt; above them, the toolbar's 46). */
-const titleBarHeight = computed(() => (layoutMode() === "above" ? 46 : 40));
+ * headers are the top edge: 8 + 32 pt; above them, the toolbar's 46; the
+ * music view has a native 52 pt toolbar). */
+const titleBarHeight = computed(() => (workspaceView() === "music" ? 52 : layoutMode() === "above" ? 46 : 40));
 
 /** macOS: the traffic lights (14 pt buttons, 23 pt apart) centered in the
  * bar's height and as far from the window's left edge as from its top.
@@ -290,6 +293,19 @@ function Workspace() {
   );
 }
 
+function MainScreen() {
+  return (
+    <>
+      <If when={workspaceView() === "music"}>
+        <MusicWorkspace onShowPane={showPane} />
+      </If>
+      <If when={workspaceView() === "terminal"}>
+        <Workspace />
+      </If>
+    </>
+  );
+}
+
 function App() {
   let win: WindowRef | undefined;
   // Closed on macOS, the app stays in the Dock. A press on its icon (or a
@@ -321,6 +337,7 @@ function App() {
   startAppIcon();
   startAppMenu();
   startAnalytics(settingsLoaded);
+  void startMusic();
   // Full screen and back to the mode it had (maximized or not).
   let beforeFullScreen: "normal" | "maximized" = "normal";
   setFullScreenToggle(() => {
@@ -335,6 +352,7 @@ function App() {
   setNoticeDismiss(() => toasts.set([]));
 
   const title = () => {
+    if (workspaceView() === "music") return "Nex Music";
     const s = currentSession();
     const t = s?.tabs.find((x) => x.id === s.active_tab);
     return t && s ? `${tabTitle(t)} - ${s.name}` : "Nex";
@@ -364,13 +382,13 @@ function App() {
               }
         }
         frame={ownWindowControls ? "none" : undefined}
-        minSize={{ width: 520, height: 320 }}
+        minSize={{ width: 720, height: 460 }}
         // Where the user left it: its place, size and mode, kept under its id.
         restoreBounds
         transparent={windowMaterial().transparent}
         backdrop={windowMaterial().backdrop}
       >
-        <Workspace />
+        <MainScreen />
       </Window>
       <SettingsWindow />
       <DiagnosticsWindow />

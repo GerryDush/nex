@@ -165,7 +165,18 @@ export function Stepper(props: {
   );
 }
 
-export function Slider(props: { value: number; onChange: (v: number) => void; min: number; max: number; step?: number; label: string; width?: number; testID?: string }) {
+export function Slider(props: {
+  value: number;
+  onChange: (v: number) => void;
+  onChangeEnd?: (v: number) => void;
+  min: number;
+  max: number;
+  step?: number;
+  label: string;
+  width?: number;
+  testID?: string;
+  disabled?: boolean;
+}) {
   return (
     <BaseSlider
       testID={props.testID}
@@ -174,7 +185,9 @@ export function Slider(props: { value: number; onChange: (v: number) => void; mi
       min={props.min}
       max={props.max}
       step={props.step}
+      disabled={props.disabled}
       onChange={(e) => typeof e.value === "number" && props.onChange(e.value)}
+      onChangeEnd={(e) => typeof e.value === "number" && props.onChangeEnd?.(e.value)}
       class="h-5 justify-center"
       style={{ width: props.width ?? 200 }}
       trackClass="h-1 rounded-full bg-fg-placeholder"

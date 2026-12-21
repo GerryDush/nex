@@ -88,6 +88,14 @@ export const lastSeenActivity = signal<Record<number, number>>({});
 /** The main window, once open. */
 export const mainWindow = signal<WindowRef | null>(null);
 
+/** What the main window shows: the music player (default) or the terminal
+ * workspace it was built on. */
+export const workspaceView = signal<"music" | "terminal">("music");
+
+/** Whether the music view's library sidebar is shown (its toggle lives in
+ * the title bar, as native apps place it). */
+export const musicSidebarOpen = signal(true);
+
 /** Whether the main window is the active one. Read from the window rather
  * than gathered from its focus events: one that opens in the background
  * never had the focus to lose. */

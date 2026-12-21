@@ -15,6 +15,10 @@ mod files;
 mod fonts;
 mod keys;
 mod launch;
+#[cfg(target_os = "macos")]
+mod macos_music;
+mod music;
+mod music_audio;
 mod omarchy;
 mod paint;
 mod rows;
@@ -34,6 +38,15 @@ pub use terminal::{NexTerminal, NexTerminalApi, NexTerminalEvent, NexTerminalPro
 #[native_module("nex-native")]
 fn native(registry: &mut Registry) {
     registry.register::<NexTerminal>().module::<Nex>().module::<stats::Diagnostics>();
+}
+
+/// The app's native components on macOS: the SwiftUI music title bar and
+/// sidebar (`nativeComponent("nex/music-titlebar")` and
+/// `nativeComponent("nex/music-sidebar")` in TSX).
+#[cfg(target_os = "macos")]
+#[native_components(macos)]
+fn macos_components(components: &nsh_platform_macos::Components) {
+    macos_music::register(components);
 }
 
 /// Changes the plugins' files off the engine's thread, then loads them
@@ -334,5 +347,111 @@ impl Nex {
     /// The user's name.
     pub fn user_name() -> String {
         std::env::var("USERNAME").or_else(|_| std::env::var("USER")).unwrap_or_default()
+    }
+
+    /// Shows the system's open dialog for audio files and resolves with
+    /// the paths picked (`null` when cancelled).
+    pub async fn pick_music_files() -> Result<Option<Vec<String>>, String> {
+        use nsh_core::file_dialog::{FileFilter, OpenDialog};
+        let dialog = OpenDialog::files()
+            .multiple(true)
+            .title("Import Music")
+            .button_label("Import")
+            .filter(FileFilter::new("Audio", music::AUDIO_EXTENSIONS.iter().copied()));
+        match pick_paths(dialog).await {
+            Ok(Some(paths)) => Ok(Some(paths.iter().map(|p| p.to_string_lossy().into_owned()).collect())),
+            Ok(None) => Ok(None),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// Shows the system's folder dialog and resolves with the audio files
+    /// in the folder picked and its subfolders, sorted (`null` when
+    /// cancelled; `[]` when it holds none).
+    pub async fn pick_music_folder() -> Result<Option<Vec<String>>, String> {
+        use nsh_core::file_dialog::OpenDialog;
+        let dialog = OpenDialog::folders().title("Import Music Folder").button_label("Import");
+        let picked = match pick_paths(dialog).await {
+            Ok(Some(paths)) => paths,
+            Ok(None) => return Ok(None),
+            Err(e) => return Err(e),
+        };
+        let files = blocking(move || music::collect_audio_files(&picked)).await.map_err(|e| e.to_string())?;
+        Ok(Some(files))
+    }
+
+    /// Reads the tags of the audio files at `paths` that exist:
+    /// `[{ path, title, artist, album, cover }]`, the title falling back to
+    /// the file's name and `cover` the cached cover image's path (or null).
+    pub async fn music_metadata(paths: Vec<String>) -> Vec<JsonValue> {
+        blocking(move || {
+            paths
+                .into_iter()
+                .filter(|p| std::path::Path::new(p).is_file())
+                .filter_map(|p| serde_json::to_value(music::track_meta(&p)).ok())
+                .collect::<Vec<JsonValue>>()
+        })
+        .await
+        .unwrap_or_default()
+    }
+
+    /// The lyrics of the audio file at `path`: a sidecar `.lrc`, `.ttml` or
+    /// `.txt` file beside it (UTF-8/UTF-16/GB18030), or the ones embedded in
+    /// its tags (ID3v2 USLT, Vorbis LYRICS, MP4 ©lyr); null when it has none.
+    pub async fn music_lyrics(path: String) -> Option<String> {
+        blocking(move || music::track_lyrics(&path)).await.ok().flatten()
+    }
+
+    /// Whether the app's precise music audio player exists here (macOS).
+    pub fn music_audio_available() -> bool {
+        music_audio::available()
+    }
+
+    /// Calls `listener` with the music audio player's events: `{ type: "load",
+    /// duration }`, `{ type: "progress", currentTime, duration }`,
+    /// `{ type: "buffer", buffering }`, `{ type: "end" }` and
+    /// `{ type: "error", message }`, until the returned function is called.
+    pub fn music_audio_on_event(#[args(event)] listener: Callback<JsonValue>, _cx: &mut ModuleCx) -> Stop {
+        use futures_util::StreamExt;
+        let (id, mut rx) = music_audio::subscribe();
+        let task = spawn(async move {
+            while let Some(event) = rx.next().await {
+                listener.post(event);
+            }
+        });
+        Stop::new(move || {
+            music_audio::unsubscribe(id);
+            drop(task);
+        })
+    }
+
+    /// Opens the audio file at `path` in the native player (`volume`, 0...1).
+    pub fn music_audio_open(path: String, volume: f64) {
+        music_audio::open(&path, volume);
+    }
+
+    /// Starts or resumes playing the opened audio file.
+    pub fn music_audio_play() {
+        music_audio::play();
+    }
+
+    /// Pauses the opened audio file.
+    pub fn music_audio_pause() {
+        music_audio::pause();
+    }
+
+    /// Moves playback to `seconds` (past the end: the end).
+    pub fn music_audio_seek(seconds: f64) {
+        music_audio::seek(seconds);
+    }
+
+    /// Sets the native player's volume (0...1).
+    pub fn music_audio_set_volume(volume: f64) {
+        music_audio::set_volume(volume);
+    }
+
+    /// Stops the native player and frees its audio file.
+    pub fn music_audio_close() {
+        music_audio::close();
     }
 }
