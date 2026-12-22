@@ -382,7 +382,7 @@ function App() {
               }
         }
         frame={ownWindowControls ? "none" : undefined}
-        minSize={{ width: 720, height: 460 }}
+        minSize={{ width: 400, height: 600 }}
         // Where the user left it: its place, size and mode, kept under its id.
         restoreBounds
         transparent={windowMaterial().transparent}

@@ -26,14 +26,56 @@ struct NexArtist: Identifiable {
     let tracks: [NexTrack]
 }
 
+func nexBuildAlbums(_ source: [NexTrack]) -> [NexAlbum] {
+    var order: [String] = []
+    var groups: [String: [NexTrack]] = [:]
+    for track in source {
+        let raw = track.album.trimmingCharacters(in: .whitespacesAndNewlines)
+        let key = raw.isEmpty ? "Unknown Album" : raw
+        if groups[key] == nil {
+            order.append(key)
+            groups[key] = []
+        }
+        groups[key]?.append(track)
+    }
+    let list: [NexAlbum] = order.map { key in
+        let tracks = groups[key] ?? []
+        let artist = tracks.first(where: { !$0.artist.isEmpty })?.artist ?? "Unknown Artist"
+        let cover = tracks.first(where: { $0.cover != nil })?.cover
+        return NexAlbum(id: key, title: key, artist: artist, cover: cover, tracks: tracks)
+    }
+    return list.sorted { $0.title.lowercased() < $1.title.lowercased() }
+}
+
+func nexBuildArtists(_ source: [NexTrack]) -> [NexArtist] {
+    var order: [String] = []
+    var groups: [String: [NexTrack]] = [:]
+    for track in source {
+        let raw = track.artist.trimmingCharacters(in: .whitespacesAndNewlines)
+        let key = raw.isEmpty ? "Unknown Artist" : raw
+        if groups[key] == nil {
+            order.append(key)
+            groups[key] = []
+        }
+        groups[key]?.append(track)
+    }
+    let list: [NexArtist] = order.map { key in
+        let tracks = groups[key] ?? []
+        let cover = tracks.first(where: { $0.cover != nil })?.cover
+        return NexArtist(id: key, name: key, cover: cover, tracks: tracks)
+    }
+    return list.sorted { $0.name.lowercased() < $1.name.lowercased() }
+}
+
 final class NexContentModel: ObservableObject {
     /// The library, transport and lyrics live in the shared Swift store; this
-    /// model adds the view's local interface state (search query binding,
-    /// hover, scrubbing) and theme colours.
+    /// model adds the view's local interface state (hover, scrubbing) and
+    /// theme colours.
     let store = NexMusicStore.shared
 
     @Published var lyricLines: [NexLyricLine] = []
     @Published var lyricCenters: [Int: CGFloat] = [:]
+    @Published var sidebarOpen = true
     @Published var dark = true
     @Published var windowBackground = true
 
@@ -67,6 +109,11 @@ final class NexContentModel: ObservableObject {
         store.objectWillChange
             .sink { [weak self] _ in self?.objectWillChange.send() }
             .store(in: &cancellables)
+        store.$searchOpen
+            .sink { [weak self] open in
+                if open { self?.hoveredRowId = nil }
+            }
+            .store(in: &cancellables)
         store.$lyrics
             .sink { [weak self] text in
                 guard let self else { return }
@@ -80,6 +127,7 @@ final class NexContentModel: ObservableObject {
             DispatchQueue.main.async { [weak self] in
                 guard let self, self.shell === shell else { return }
                 self.store.emitNowPlayingState()
+                NexShell.shared.emit("searchOpen", self.store.searchOpen)
             }
         }
     }
@@ -88,9 +136,10 @@ final class NexContentModel: ObservableObject {
 
     var section: String { store.section }
     var tracks: [NexTrack] { store.tracks }
-    var query: String {
-        get { store.query }
-        set { store.query = newValue }
+    var searchOpen: Bool { store.searchOpen }
+    var searchQuery: String {
+        get { store.searchQuery }
+        set { store.searchQuery = newValue }
     }
     var currentId: String? { store.currentId }
     var playing: Bool { store.playing }
@@ -120,9 +169,11 @@ final class NexContentModel: ObservableObject {
     func remove(_ id: String) { store.removeTrack(id) }
     func importFiles() { store.importMusicFiles() }
     func importFolder() { store.importMusicFolder() }
+    func closeSearch() { store.closeSearch() }
 
     func update(json: String) {
         guard let obj = nexParseObject(json) else { return }
+        if let v = obj["sidebarOpen"] as? Bool, v != sidebarOpen { sidebarOpen = v }
         if let v = obj["dark"] as? Bool, v != dark { dark = v }
         if let v = obj["windowBackground"] as? Bool, v != windowBackground { windowBackground = v }
         guard let theme = obj["theme"] as? [String: Any] else { return }
@@ -136,58 +187,9 @@ final class NexContentModel: ObservableObject {
         if let v = theme["destructive"] as? String, v != destructiveHex { destructiveHex = v }
     }
 
-    var normalizedQuery: String {
-        query.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-    }
+    var albums: [NexAlbum] { nexBuildAlbums(tracks) }
 
-    var filteredTracks: [NexTrack] {
-        let q = normalizedQuery
-        if q.isEmpty { return tracks }
-        return tracks.filter { t in
-            t.title.lowercased().contains(q) || t.artist.lowercased().contains(q) || t.album.lowercased().contains(q)
-        }
-    }
-
-    var albums: [NexAlbum] {
-        var order: [String] = []
-        var groups: [String: [NexTrack]] = [:]
-        for track in filteredTracks {
-            let raw = track.album.trimmingCharacters(in: .whitespacesAndNewlines)
-            let key = raw.isEmpty ? "Unknown Album" : raw
-            if groups[key] == nil {
-                order.append(key)
-                groups[key] = []
-            }
-            groups[key]?.append(track)
-        }
-        let list: [NexAlbum] = order.map { key in
-            let tracks = groups[key] ?? []
-            let artist = tracks.first(where: { !$0.artist.isEmpty })?.artist ?? "Unknown Artist"
-            let cover = tracks.first(where: { $0.cover != nil })?.cover
-            return NexAlbum(id: key, title: key, artist: artist, cover: cover, tracks: tracks)
-        }
-        return list.sorted { $0.title.lowercased() < $1.title.lowercased() }
-    }
-
-    var artists: [NexArtist] {
-        var order: [String] = []
-        var groups: [String: [NexTrack]] = [:]
-        for track in filteredTracks {
-            let raw = track.artist.trimmingCharacters(in: .whitespacesAndNewlines)
-            let key = raw.isEmpty ? "Unknown Artist" : raw
-            if groups[key] == nil {
-                order.append(key)
-                groups[key] = []
-            }
-            groups[key]?.append(track)
-        }
-        let list: [NexArtist] = order.map { key in
-            let tracks = groups[key] ?? []
-            let cover = tracks.first(where: { $0.cover != nil })?.cover
-            return NexArtist(id: key, name: key, cover: cover, tracks: tracks)
-        }
-        return list.sorted { $0.name.lowercased() < $1.name.lowercased() }
-    }
+    var artists: [NexArtist] { nexBuildArtists(tracks) }
 
     var currentTrack: NexTrack? {
         guard let id = currentId else { return nil }
@@ -207,22 +209,9 @@ final class NexContentModel: ObservableObject {
     }
 }
 
-extension View {
-    /// macOS 26's soft scroll edge effect at the top (content fading and
-    /// blurring as it passes under the floating title bar).
-    @ViewBuilder
-    func nexSoftTopEdge() -> some View {
-        if #available(macOS 26.0, *) {
-            self.scrollEdgeEffectStyle(.soft, for: .top)
-        } else {
-            self
-        }
-    }
-}
-
 /// A section's scroll view: it fills the content column under the title
-/// bar, insets its content by the bar's height on top (so the soft edge
-/// effect covers that strip) and lets content scroll beneath the bar.
+/// bar, insets its content by the bar's height on top and lets content scroll
+/// beneath the bar.
 struct NexSectionScroll<Content: View>: View {
     let content: () -> Content
 
@@ -237,7 +226,6 @@ struct NexSectionScroll<Content: View>: View {
         .safeAreaInset(edge: .top, spacing: 0) {
             Color.clear.frame(height: 52)
         }
-        .nexSoftTopEdge()
     }
 }
 
@@ -346,43 +334,6 @@ struct NexEmptyLibrary: View {
     }
 }
 
-struct NexPageHeader: View {
-    @ObservedObject var model: NexContentModel
-    let title: String
-    let subtitle: String
-    let searchable: Bool
-    let ctx: UnsafeMutableRawPointer?
-    let emit: NexEmitCallback?
-
-    private var searchBinding: Binding<String> {
-        Binding(
-            get: { model.query },
-            set: { value in
-                guard value != model.query else { return }
-                model.query = value
-            }
-        )
-    }
-
-    var body: some View {
-        HStack(alignment: .center, spacing: 12) {
-            VStack(alignment: .leading, spacing: 2) {
-                Text(title)
-                    .font(.system(size: 22, weight: .bold))
-                    .foregroundStyle(Color.primary)
-                Text(subtitle)
-                    .font(.system(size: 12))
-                    .foregroundStyle(Color.secondary.opacity(0.8))
-            }
-            Spacer(minLength: 12)
-            if searchable {
-                NexSearchField(text: searchBinding, placeholder: "Search Music", dark: model.dark)
-                    .frame(width: 220)
-            }
-        }
-    }
-}
-
 struct NexTrackRow: View {
     @ObservedObject var model: NexContentModel
     let track: NexTrack
@@ -451,6 +402,12 @@ struct NexTrackRow: View {
                 .fill(Color.primary.opacity(isCurrent ? 0.12 : (isHovered ? 0.06 : 0)))
         )
         .onHover { inside in
+            // The search overlay covers the list: hovering it must not light up
+            // the rows behind it.
+            if model.searchOpen {
+                if model.hoveredRowId == track.id { model.hoveredRowId = nil }
+                return
+            }
             if inside {
                 model.hoveredRowId = track.id
             } else if model.hoveredRowId == track.id {
@@ -530,11 +487,10 @@ struct NexDiscoverView: View {
         } else {
             NexSectionScroll {
                 VStack(alignment: .leading, spacing: 24) {
-                    NexPageHeader(model: model, title: "Discover", subtitle: "Music from your library", searchable: false, ctx: ctx, emit: emit)
                     recentSection
                     albumsSection
                 }
-                .padding(.horizontal, 26)
+                .padding(.horizontal, 12)
                 .padding(.top, 18)
                 .padding(.bottom, 110)
             }
@@ -615,22 +571,6 @@ struct NexAlbumCard: View {
 
 // MARK: - Songs
 
-struct NexNoResults: View {
-    let message: String
-
-    var body: some View {
-        VStack(spacing: 8) {
-            Image(systemName: "magnifyingglass")
-                .font(.system(size: 22))
-                .foregroundStyle(.secondary)
-            Text(message)
-                .font(.system(size: 13))
-                .foregroundStyle(.secondary)
-        }
-        .frame(maxWidth: .infinity, maxHeight: .infinity)
-    }
-}
-
 struct NexSongsView: View {
     @ObservedObject var model: NexContentModel
     let ctx: UnsafeMutableRawPointer?
@@ -642,29 +582,13 @@ struct NexSongsView: View {
         } else {
             NexSectionScroll {
                 VStack(spacing: 0) {
-                    NexPageHeader(
-                        model: model,
-                        title: "Songs",
-                        subtitle: "\(model.filteredTracks.count) \(model.filteredTracks.count == 1 ? "song" : "songs")",
-                        searchable: true,
-                        ctx: ctx,
-                        emit: emit
-                    )
-                    .padding(.horizontal, 26)
-                    .padding(.top, 18)
-                    .padding(.bottom, 12)
-
-                    if model.filteredTracks.isEmpty {
-                        NexNoResults(message: "No songs match your search")
-                            .frame(minHeight: 260)
-                    } else {
-                        LazyVStack(spacing: 2) {
-                            ForEach(model.filteredTracks) { track in
-                                row(track)
-                            }
+                    LazyVStack(spacing: 2) {
+                        ForEach(model.tracks) { track in
+                            row(track)
                         }
-                        .padding(.horizontal, 22)
                     }
+                    .padding(.horizontal, 4)
+                    .padding(.top, 18)
                 }
                 .padding(.bottom, 110)
             }
@@ -703,31 +627,15 @@ struct NexAlbumsView: View {
         let albums = model.albums
         return NexSectionScroll {
             VStack(spacing: 0) {
-                NexPageHeader(
-                    model: model,
-                    title: "Albums",
-                    subtitle: "\(albums.count) \(albums.count == 1 ? "album" : "albums")",
-                    searchable: true,
-                    ctx: ctx,
-                    emit: emit
-                )
-                .padding(.horizontal, 26)
-                .padding(.top, 18)
-                .padding(.bottom, 14)
-
-                if albums.isEmpty {
-                    NexNoResults(message: "No albums match your search")
-                        .frame(minHeight: 260)
-                } else {
-                    LazyVGrid(columns: [GridItem(.adaptive(minimum: 150), spacing: 18)], alignment: .leading, spacing: 22) {
-                        ForEach(albums) { album in
-                            NexAlbumGridCard(model: model, album: album) {
-                                model.selectedAlbum = album.id
-                            }
+                LazyVGrid(columns: [GridItem(.adaptive(minimum: 150), spacing: 18)], alignment: .leading, spacing: 22) {
+                    ForEach(albums) { album in
+                        NexAlbumGridCard(model: model, album: album) {
+                            model.selectedAlbum = album.id
                         }
                     }
-                    .padding(.horizontal, 26)
                 }
+                .padding(.horizontal, 12)
+                .padding(.top, 18)
             }
             .padding(.bottom, 110)
         }
@@ -777,7 +685,7 @@ struct NexAlbumDetail: View {
         NexSectionScroll {
             VStack(alignment: .leading, spacing: 0) {
                 NexBackButton(title: "Albums") { model.selectedAlbum = nil }
-                    .padding(.leading, 16)
+                    .padding(.leading, 2)
                     .padding(.top, 10)
 
             HStack(alignment: .bottom, spacing: 18) {
@@ -817,7 +725,7 @@ struct NexAlbumDetail: View {
                 }
                 Spacer(minLength: 0)
             }
-            .padding(.horizontal, 26)
+            .padding(.horizontal, 12)
             .padding(.top, 10)
             .padding(.bottom, 16)
 
@@ -832,7 +740,7 @@ struct NexAlbumDetail: View {
                         )
                     }
                 }
-                .padding(.horizontal, 22)
+                .padding(.horizontal, 4)
             }
             .padding(.bottom, 110)
         }
@@ -860,58 +768,42 @@ struct NexArtistsView: View {
         let artists = model.artists
         return NexSectionScroll {
             VStack(spacing: 0) {
-                NexPageHeader(
-                    model: model,
-                    title: "Artists",
-                    subtitle: "\(artists.count) \(artists.count == 1 ? "artist" : "artists")",
-                    searchable: true,
-                    ctx: ctx,
-                    emit: emit
-                )
-                .padding(.horizontal, 26)
-                .padding(.top, 18)
-                .padding(.bottom, 14)
-
-                if artists.isEmpty {
-                    NexNoResults(message: "No artists match your search")
-                        .frame(minHeight: 260)
-                } else {
-                    LazyVStack(spacing: 4) {
-                        ForEach(artists) { artist in
-                            Button(action: { model.selectedArtist = artist.id }) {
-                                HStack(spacing: 12) {
-                                    NexCoverArt(
-                                        title: artist.name,
-                                        size: 38,
-                                        corner: 19,
-                                        accentHex: model.accentHex,
-                                        accentForegroundHex: model.accentForegroundHex,
-                                        cover: artist.cover
-                                    )
-                                    VStack(alignment: .leading, spacing: 1) {
-                                        Text(artist.name)
-                                            .font(.system(size: 13, weight: .medium))
-                                            .foregroundStyle(Color.primary)
-                                            .lineLimit(1)
-                                        Text("\(artist.tracks.count) \(artist.tracks.count == 1 ? "song" : "songs")")
-                                            .font(.system(size: 11))
-                                            .foregroundStyle(Color.secondary)
-                                    }
-                                    Spacer(minLength: 8)
-                                    Image(systemName: "chevron.right")
-                                        .font(.system(size: 10, weight: .semibold))
-                                        .foregroundStyle(Color.secondary.opacity(0.8))
+                LazyVStack(spacing: 4) {
+                    ForEach(artists) { artist in
+                        Button(action: { model.selectedArtist = artist.id }) {
+                            HStack(spacing: 12) {
+                                NexCoverArt(
+                                    title: artist.name,
+                                    size: 38,
+                                    corner: 19,
+                                    accentHex: model.accentHex,
+                                    accentForegroundHex: model.accentForegroundHex,
+                                    cover: artist.cover
+                                )
+                                VStack(alignment: .leading, spacing: 1) {
+                                    Text(artist.name)
+                                        .font(.system(size: 13, weight: .medium))
+                                        .foregroundStyle(Color.primary)
+                                        .lineLimit(1)
+                                    Text("\(artist.tracks.count) \(artist.tracks.count == 1 ? "song" : "songs")")
+                                        .font(.system(size: 11))
+                                        .foregroundStyle(Color.secondary)
                                 }
-                                .padding(.vertical, 7)
-                                .padding(.horizontal, 10)
-                                .contentShape(Rectangle())
+                                Spacer(minLength: 8)
+                                Image(systemName: "chevron.right")
+                                    .font(.system(size: 10, weight: .semibold))
+                                    .foregroundStyle(Color.secondary.opacity(0.8))
                             }
-                            .buttonStyle(.plain)
-                            .help("Open \(artist.name)")
+                            .padding(.vertical, 7)
+                            .padding(.horizontal, 8)
+                            .contentShape(Rectangle())
                         }
+                        .buttonStyle(.plain)
+                        .help("Open \(artist.name)")
                     }
-                    .padding(.horizontal, 20)
                 }
+                .padding(.horizontal, 4)
+                .padding(.top, 18)
             }
             .padding(.bottom, 110)
         }
@@ -928,7 +820,7 @@ struct NexArtistDetail: View {
         NexSectionScroll {
             VStack(alignment: .leading, spacing: 0) {
                 NexBackButton(title: "Artists") { model.selectedArtist = nil }
-                    .padding(.leading, 16)
+                    .padding(.leading, 2)
                     .padding(.top, 10)
 
             HStack(alignment: .center, spacing: 16) {
@@ -963,7 +855,7 @@ struct NexArtistDetail: View {
                 }
                 Spacer(minLength: 0)
             }
-            .padding(.horizontal, 26)
+            .padding(.horizontal, 12)
             .padding(.top, 10)
             .padding(.bottom, 16)
 
@@ -978,7 +870,7 @@ struct NexArtistDetail: View {
                         )
                     }
                 }
-                .padding(.horizontal, 22)
+                .padding(.horizontal, 4)
             }
             .padding(.bottom, 110)
         }
@@ -2099,11 +1991,327 @@ struct NexNowPlayingBackdrop: View {
     }
 }
 
+private struct NexSliderSizeKey: PreferenceKey {
+    static let defaultValue = CGSize.zero
+    static func reduce(value: inout CGSize, nextValue: () -> CGSize) {
+        value = nextValue()
+    }
+}
+
+private extension CGFloat {
+    func nexClamped(to range: ClosedRange<CGFloat>) -> CGFloat {
+        Swift.min(Swift.max(self, range.lowerBound), range.upperBound)
+    }
+}
+
+enum NexSliderLabelLocation {
+    case bottom
+    case side
+}
+
+/// Apple Music's "elastic" slider (ported from Sim-Radio's ElasticSlider): a
+/// capsule track without a knob. While dragged it grows taller and brighter,
+/// and stretches past its ends when the drag goes beyond the range.
+struct NexElasticSlider<LeadingLabel: View, TrailingLabel: View>: View {
+    @Binding private var value: Double
+    private let range: ClosedRange<Double>
+    private let labelLocation: NexSliderLabelLocation
+    private let activeHeight: CGFloat
+    private let hoverHeight: CGFloat
+    private let inactiveHeight: CGFloat
+    private let growth: CGFloat
+    private let stretchNarrowing: CGFloat
+    private let maxStretch: CGFloat
+    private let leadingLabel: LeadingLabel
+    private let trailingLabel: TrailingLabel
+    private let onEditingChanged: (Bool) -> Void
+
+    @State private var stretchingValue: CGFloat = 0
+    @State private var viewSize: CGSize = .zero
+    @State private var isActive = false
+    @State private var hovering = false
+
+    init(
+        value: Binding<Double>,
+        range: ClosedRange<Double>,
+        labelLocation: NexSliderLabelLocation = .side,
+        activeHeight: CGFloat = 14,
+        hoverHeight: CGFloat = 14,
+        inactiveHeight: CGFloat = 7,
+        growth: CGFloat = 9,
+        stretchNarrowing: CGFloat = 4,
+        maxStretch: CGFloat = 0,
+        onEditingChanged: @escaping (Bool) -> Void = { _ in },
+        @ViewBuilder leadingLabel: () -> LeadingLabel,
+        @ViewBuilder trailingLabel: () -> TrailingLabel
+    ) {
+        _value = value
+        self.range = range
+        self.labelLocation = labelLocation
+        self.activeHeight = activeHeight
+        self.hoverHeight = hoverHeight
+        self.inactiveHeight = inactiveHeight
+        self.growth = growth
+        self.stretchNarrowing = stretchNarrowing
+        self.maxStretch = maxStretch
+        self.onEditingChanged = onEditingChanged
+        self.leadingLabel = leadingLabel()
+        self.trailingLabel = trailingLabel()
+    }
+
+    private var activeColor: Color { Color.white.opacity(0.95) }
+    private var inactiveColor: Color { Color.white.opacity(0.62) }
+    private var trackColor: Color { Color.white.opacity(0.24) }
+
+    var body: some View {
+        Group {
+            if labelLocation == .bottom {
+                bottomLabeledTrack
+            } else {
+                sideLabeledTrack
+            }
+        }
+        .contentShape(Rectangle())
+        .onHover { hovering = $0 }
+        .animation(.smooth(duration: 0.25), value: isExpanded)
+    }
+
+    /// The slider expands while hovered or dragged.
+    private var isExpanded: Bool { isActive || hovering }
+
+    /// Hover only grows the track partway; dragging reaches the full height.
+    private var currentTrackHeight: CGFloat {
+        if isActive {
+            return activeHeight - abs(normalizedStretchingValue) * stretchNarrowing
+        }
+        return hovering ? hoverHeight : inactiveHeight
+    }
+
+    @ViewBuilder
+    private func styled<Content: View>(_ content: Content) -> some View {
+        content.foregroundStyle(isExpanded ? activeColor : inactiveColor)
+    }
+
+    private var bottomLabeledTrack: some View {
+        VStack(spacing: 0) {
+            track
+            HStack(spacing: 0) {
+                let padding = (isExpanded ? 0 : growth) + maxStretch
+                styled(leadingLabel)
+                    .padding(.leading, padding - leadingStretch)
+                Spacer()
+                styled(trailingLabel)
+                    .padding(.trailing, padding - trailingStretch)
+            }
+        }
+    }
+
+    private var sideLabeledTrack: some View {
+        // The icons sit flush with the row's content edges (aligned with the
+        // other controls); the negative spacing cancels the track's internal
+        // growth/maxStretch insets so the resting gap between an icon and the
+        // capsule is 12pt, shrinking to 3pt while hovered/dragged.
+        HStack(spacing: 12 - growth - maxStretch) {
+            styled(leadingLabel)
+                .offset(x: -leadingStretch)
+            track
+            styled(trailingLabel)
+                .offset(x: trailingStretch)
+        }
+    }
+
+    private var track: some View {
+        GeometryReader { geometry in
+            let size = geometry.size
+            ZStack {
+                Capsule()
+                    .fill(trackColor)
+                let fillWidth = max(0, normalized(CGFloat(value))
+                    * trackWidth(for: size.width, active: isExpanded)
+                    - leadingStretch + trailingStretch)
+                Capsule()
+                    .fill(isExpanded ? activeColor : inactiveColor)
+                    .mask(
+                        Rectangle()
+                            .frame(width: fillWidth)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                    )
+            }
+            .preference(key: NexSliderSizeKey.self, value: size)
+            .frame(height: currentTrackHeight)
+            .padding(.horizontal, isExpanded ? 0 : growth)
+            .padding(.leading, maxStretch - leadingStretch)
+            .padding(.trailing, maxStretch - trailingStretch)
+            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .center)
+            .onPreferenceChange(NexSliderSizeKey.self) { value in
+                viewSize = value
+            }
+            .highPriorityGesture(
+                DragGesture(minimumDistance: 0)
+                    .onChanged { gesture in
+                        if !isActive {
+                            isActive = true
+                            onEditingChanged(true)
+                        }
+                        // Map the pointer's absolute x onto the (expanded) track
+                        // so a plain click jumps to that position.
+                        let inset = maxStretch - leadingStretch
+                        let width = max(1, trackWidth(for: size.width, active: true))
+                        let progress = CGFloat(range.lowerBound)
+                            + ((gesture.location.x - inset) / width) * rangeDistance
+                        self.value = Double(progress.nexClamped(to: CGFloat(range.lowerBound)...CGFloat(range.upperBound)))
+                        if progress < CGFloat(range.lowerBound) {
+                            stretchingValue = normalized(progress - CGFloat(range.lowerBound))
+                        } else if progress > CGFloat(range.upperBound) {
+                            stretchingValue = normalized(progress - CGFloat(range.upperBound))
+                        } else {
+                            stretchingValue = 0
+                        }
+                    }
+                    .onEnded { _ in
+                        stretchingValue = 0
+                        isActive = false
+                        onEditingChanged(false)
+                    }
+            )
+        }
+        .frame(height: activeHeight)
+    }
+
+    private var rangeDistance: CGFloat {
+        CGFloat(range.upperBound - range.lowerBound)
+    }
+
+    private var normalizedStretchingValue: CGFloat {
+        guard maxStretch != 0 else { return 0 }
+        let trackW = activeTrackWidth
+        guard trackW != 0, viewSize.width > maxStretch * 2 else { return 0 }
+        let maxValue = maxStretch / trackW / 0.2
+        return stretchingValue.nexClamped(to: -maxValue...maxValue) / maxValue
+    }
+
+    private var leadingStretch: CGFloat {
+        let value = normalizedStretchingValue
+        let stretch = abs(value) * maxStretch
+        return value < 0 ? stretch : -stretch * 0.5
+    }
+
+    private var trailingStretch: CGFloat {
+        let value = normalizedStretchingValue
+        let stretch = abs(value) * maxStretch
+        return stretchingValue > 0 ? stretch : -stretch * 0.5
+    }
+
+    private func normalized(_ value: CGFloat) -> CGFloat {
+        guard rangeDistance > 0 else { return 0 }
+        return (value - CGFloat(range.lowerBound)) / rangeDistance
+    }
+
+    private var activeTrackWidth: CGFloat {
+        trackWidth(for: viewSize.width, active: true)
+    }
+
+    private func trackWidth(for viewWidth: CGFloat, active: Bool) -> CGFloat {
+        max(0, viewWidth - maxStretch * 2 - (active ? 0 : growth * 2))
+    }
+}
+
+/// Scales a transport button down while pressed and flashes a circular tint
+/// behind it, lingering briefly after release (as in Apple Music).
+struct NexPlayerButtonStyle: ButtonStyle {
+    let size: CGFloat
+
+    func makeBody(configuration: Configuration) -> some View {
+        StyleBody(configuration: configuration, size: size)
+    }
+
+    struct StyleBody: View {
+        let configuration: Configuration
+        let size: CGFloat
+        @State private var showCircle = false
+
+        var body: some View {
+            configuration.label
+                .frame(width: size, height: size)
+                .background(
+                    Circle()
+                        .fill(Color.white.opacity(showCircle ? 0.16 : 0))
+                )
+                .scaleEffect(configuration.isPressed ? 0.85 : 1)
+                .animation(.easeOut(duration: 0.15), value: configuration.isPressed)
+                .onChange(of: configuration.isPressed) { _, pressed in
+                    if pressed {
+                        showCircle = true
+                    } else {
+                        DispatchQueue.main.asyncAfter(deadline: .now() + 0.2) {
+                            withAnimation(.easeOut(duration: 0.2)) {
+                                showCircle = false
+                            }
+                        }
+                    }
+                }
+        }
+    }
+}
+
+/// An invisible layout slot that reports its frame in the compact Now
+/// Playing coordinate space, so the single shared artwork view can morph
+/// between the avatar slot and the big cover slot.
+private struct NexCoverSlot: View {
+    let mode: Bool
+
+    var body: some View {
+        Color.clear
+            .background(
+                GeometryReader { proxy in
+                    Color.clear.preference(
+                        key: NexCoverSlotKey.self,
+                        value: [mode: proxy.frame(in: .named("compactNowPlaying"))]
+                    )
+                }
+            )
+    }
+}
+
+private struct NexCoverSlotKey: PreferenceKey {
+    static let defaultValue: [Bool: CGRect] = [:]
+
+    static func reduce(value: inout [Bool: CGRect], nextValue: () -> [Bool: CGRect]) {
+        value.merge(nextValue()) { _, new in new }
+    }
+}
+
+private struct NexCompactControlsHeightKey: PreferenceKey {
+    static let defaultValue: CGFloat = 0
+
+    static func reduce(value: inout CGFloat, nextValue: () -> CGFloat) {
+        value = max(value, nextValue())
+    }
+}
+
 struct NexNowPlayingView: View {
     @ObservedObject var model: NexContentModel
     let track: NexTrack
     let ctx: UnsafeMutableRawPointer?
     let emit: NexEmitCallback?
+    @State private var backwardTrigger = 0
+    @State private var forwardTrigger = 0
+    @State private var minVolumeTrigger = false
+    @State private var maxVolumeTrigger = false
+    @State private var playPressed = false
+    @State private var playCircle = false
+    @State private var showTranslations = true
+    @State private var showLyrics = true
+    /// Compact layout: tapping the small artwork ("avatar") switches to the
+    /// big cover view; tapping the cover switches back to the lyrics.
+    @State private var showCompactCover = false
+    /// Measured artwork slot frames for each compact mode (false: avatar
+    /// slot, true: big cover slot), used to animate the shared artwork.
+    @State private var coverSlots: [Bool: CGRect] = [:]
+    /// Compact layout: the bottom controls slide out downward while the
+    /// lyrics are scrolled down, and slide back up when scrolling up.
+    @State private var compactControlsHidden = false
+    @State private var compactControlsHeight: CGFloat = 240
 
     private var seekBinding: Binding<Double> {
         Binding(
@@ -2140,39 +2348,248 @@ struct NexNowPlayingView: View {
     }
 
     var body: some View {
-        ZStack(alignment: .topLeading) {
-            GeometryReader { geo in
-                let leftWidth = min(440, max(320, geo.size.width * 0.40))
-                let coverSize = max(180, min(leftWidth - 56, geo.size.height * 0.50, 400))
-                // The lyric pane keeps its relative place in the window as it
-                // grows: it starts 40% across the window rather than right
-                // after the (capped) left panel, so the lyrics position scales
-                // with the window width too.
-                let lyricStart = max(leftWidth, geo.size.width * 0.40)
-                HStack(alignment: .top, spacing: 0) {
-                    leftPanel(coverSize: coverSize)
-                        .frame(width: leftWidth)
-                    if lyricStart > leftWidth {
-                        Color.clear.frame(width: lyricStart - leftWidth)
-                    }
-                    NexMetalLyricsView(model: model, onSeek: { seconds in
-                        // Let the player's reported progress drive the lyrics
-                        // after the seek (no optimistic local position jump).
-                        model.seek(seconds)
-                        // Like LyricsBlossom, tapping a lyric line starts
-                        // playback from that line even when paused.
-                        if !model.playing {
-                            model.store.togglePlay()
+        GeometryReader { geo in
+            // Layout follows LyricsBlossom: a left column ~55% of the
+            // window height starting at ~4% from the edge. The cover fills
+            // the column; it only shrinks when the window height is too
+            // short for the controls below it, and the column itself is
+            // capped so the lyrics pane is never narrower than the cover.
+            // When the pane would get too narrow for that, the view
+            // switches to the single-column compact layout.
+            let hPad = min(80, max(24, geo.size.width * 0.04))
+            let lyricTarget = geo.size.width * 0.488
+            let lyricsInset = 42 * max(1, (geo.size.width - lyricTarget) / 600)
+            // The column width cap reserves the lyrics view's own side
+            // insets so the lyric text area (pane minus insets) stays at
+            // least as wide as the cover, not just the raw pane.
+            let columnWidth = max(200, min(geo.size.height * 0.548, geo.size.width * 0.5, (geo.size.width - hPad - lyricsInset * 2) / 2))
+            let columnRight = hPad + columnWidth
+            let coverSize = max(100, min(columnWidth, geo.size.height - 351))
+            let lyricStart = max(columnRight, lyricTarget - lyricsInset)
+            let compact = geo.size.width < columnRight + 400
+            ZStack(alignment: .topLeading) {
+                if compact {
+                    compactBody
+                } else {
+                    // The left panel keeps one identity and slides between its
+                    // left-column position and the centred one when the lyrics
+                    // are hidden, so the change animates instead of flashing.
+                    let leftX: CGFloat = showLyrics ? hPad : (geo.size.width - columnWidth) / 2
+                    ZStack(alignment: .topLeading) {
+                        if showLyrics {
+                            lyricsView()
+                                .frame(width: max(0, geo.size.width - lyricStart), height: geo.size.height)
+                                .offset(x: lyricStart)
+                                .transition(.opacity)
                         }
-                    })
-                    .frame(width: max(0, geo.size.width - lyricStart), height: geo.size.height)
+                        leftPanel(coverSize: coverSize)
+                            .frame(width: columnWidth, height: geo.size.height)
+                            .offset(x: leftX)
+                    }
+                    .frame(width: geo.size.width, height: geo.size.height, alignment: .topLeading)
+                    .animation(.smooth(duration: 0.32), value: showLyrics)
+                }
+                topBar(compact: compact)
+            }
+            .frame(width: geo.size.width, height: geo.size.height, alignment: .topLeading)
+            .onChange(of: compact) { _, isCompact in
+                // Entering the compact layout mirrors the wide layout's
+                // lyrics state: lyrics closed means the cover view.
+                if isCompact {
+                    showCompactCover = !showLyrics
                 }
             }
-            topBar
         }
     }
 
-    private var topBar: some View {
+    private func lyricsView(fixedHeight: CGFloat? = nil, topInsetFraction: CGFloat = 0) -> some View {
+        NexMetalLyricsView(
+            model: model,
+            showTranslations: showTranslations,
+            onUserScroll: { deltaY in
+                // Positive deltaY moves the lyrics down (towards earlier
+                // lines): tuck the compact controls away downward; scrolling
+                // up brings them back.
+                if deltaY > 0, !compactControlsHidden {
+                    withAnimation(.smooth(duration: 0.25)) { compactControlsHidden = true }
+                } else if deltaY < 0, compactControlsHidden {
+                    withAnimation(.smooth(duration: 0.25)) { compactControlsHidden = false }
+                }
+            },
+            fixedHeight: fixedHeight,
+            topInsetFraction: topInsetFraction,
+            onSeek: { seconds in
+                // Let the player's reported progress drive the lyrics
+                // after the seek (no optimistic local position jump).
+                model.seek(seconds)
+                // Like LyricsBlossom, tapping a lyric line starts
+                // playback from that line even when paused.
+                if !model.playing {
+                    model.store.togglePlay()
+                }
+            }
+        )
+    }
+
+    private var compactBody: some View {
+        GeometryReader { geo in
+            let side: CGFloat = 20
+            let coverSize = max(120, min(geo.size.width - side * 2, geo.size.height - 340))
+            ZStack(alignment: .topLeading) {
+                VStack(spacing: 0) {
+                    // Mode-specific upper area: lyrics view or big cover.
+                    // Both stay mounted and cross-fade; the titles get their
+                    // own rise/fade motion driven by the mode flag.
+                    ZStack(alignment: .topLeading) {
+                        compactLyricsTop(side: side, fullHeight: geo.size.height)
+                            .opacity(showCompactCover ? 0 : 1)
+                            .allowsHitTesting(!showCompactCover)
+                        compactCoverTop(coverSize: coverSize, side: side)
+                            .opacity(showCompactCover ? 1 : 0)
+                            .allowsHitTesting(showCompactCover)
+                    }
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    // Shared bottom controls, identical in both modes and
+                    // keeping the cover view's spacing/height.
+                    VStack(spacing: 0) {
+                        progressSection
+                            .padding(.horizontal, side)
+                            .padding(.bottom, 12)
+                        transportRow
+                            .padding(.horizontal, side)
+                            .padding(.bottom, 14)
+                        volumeRow
+                            .padding(.horizontal, side)
+                        // Compact layout: the lyrics/translation toggles sit
+                        // at the bottom-left corner, below the volume slider.
+                        HStack(spacing: 0) {
+                            lyricsTogglesPill(compact: true)
+                            Spacer(minLength: 0)
+                        }
+                        .padding(.leading, side)
+                        // Same gap as between the transport row and the volume.
+                        .padding(.top, 14)
+                        .padding(.bottom, side)
+                    }
+                    .background(
+                        GeometryReader { proxy in
+                            Color.clear.preference(key: NexCompactControlsHeightKey.self, value: proxy.size.height)
+                        }
+                    )
+                    // Collapsing the controls' height hands their space to
+                    // the lyrics above; the content stays top-aligned so it
+                    // slides out downward as the frame shrinks.
+                    .frame(height: compactControlsHidden ? 0 : compactControlsHeight, alignment: .top)
+                    .allowsHitTesting(!compactControlsHidden)
+                    .animation(.smooth(duration: 0.25), value: compactControlsHidden)
+                }
+                // One persistent artwork view morphs between the small
+                // avatar slot (lyrics view) and the big cover slot (cover
+                // view), a shared-element transition rather than a cross-fade.
+                let fallback = showCompactCover
+                    ? CGRect(x: (geo.size.width - coverSize) / 2, y: 66, width: coverSize, height: coverSize)
+                    : CGRect(x: 20, y: 52, width: 64, height: 64)
+                let rect = coverSlots[showCompactCover] ?? coverSlots[!showCompactCover] ?? fallback
+                Button(action: {
+                    withAnimation(.smooth(duration: 0.3)) {
+                        showCompactCover.toggle()
+                        showLyrics = !showCompactCover
+                        compactControlsHidden = false
+                    }
+                }) {
+                    NexNowPlayingCover(
+                        track: track,
+                        accentHex: model.accentHex,
+                        accentForegroundHex: model.accentForegroundHex,
+                        playing: model.playing,
+                        position: model.displayPosition,
+                        size: rect.width,
+                        corner: showCompactCover ? 14 : 10,
+                        dragging: model.draggingSeek
+                    )
+                    .shadow(color: .black.opacity(showCompactCover ? 0.38 : 0), radius: 24, x: 0, y: 14)
+                    .contentShape(RoundedRectangle(cornerRadius: showCompactCover ? 14 : 10, style: .continuous))
+                }
+                .buttonStyle(.plain)
+                .help(showCompactCover ? "Show Lyrics" : "Show Cover")
+                .frame(width: rect.width, height: rect.height)
+                .position(x: rect.midX, y: rect.midY)
+                .animation(.smooth(duration: 0.3), value: rect)
+            }
+            .frame(width: geo.size.width, height: geo.size.height, alignment: .topLeading)
+            .coordinateSpace(name: "compactNowPlaying")
+            .onPreferenceChange(NexCoverSlotKey.self) { slots in
+                coverSlots = slots
+            }
+            .onPreferenceChange(NexCompactControlsHeightKey.self) { height in
+                if height > 1 { compactControlsHeight = height }
+            }
+            .animation(.smooth(duration: 0.28), value: showCompactCover)
+        }
+    }
+
+    private func compactLyricsTop(side: CGFloat, fullHeight: CGFloat) -> some View {
+        // Header row: 52 top + 64 cover + 12 gap.
+        let headerHeight: CGFloat = 128
+        return VStack(spacing: 0) {
+            HStack(alignment: .center, spacing: 12) {
+                NexCoverSlot(mode: false)
+                    .frame(width: 64, height: 64)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(track.title)
+                        .font(.system(size: 17, weight: .semibold))
+                        .foregroundStyle(.white)
+                        .lineLimit(1)
+                    Text(track.artist.isEmpty ? "Unknown Artist" : track.artist)
+                        .font(.system(size: 13))
+                        .foregroundStyle(.white.opacity(0.68))
+                        .lineLimit(1)
+                }
+                // Fades in from slightly below as the cover title leaves.
+                .opacity(showCompactCover ? 0 : 1)
+                .offset(y: showCompactCover ? 12 : 0)
+                Spacer(minLength: 8)
+                trackMenuButton
+            }
+            .padding(.horizontal, side)
+            .padding(.top, 52)
+            .padding(.bottom, 12)
+
+            if showLyrics {
+                // The Metal view starts below the header (so nothing bleeds
+                // behind it) and keeps the height of the fully expanded
+                // lyrics area while the layout clips it; the focal point is
+                // shifted so the active line stays at 40% of the window.
+                let lyricsHeight = max(1, fullHeight - headerHeight)
+                lyricsView(
+                    fixedHeight: lyricsHeight,
+                    topInsetFraction: headerHeight / max(1, fullHeight)
+                )
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else {
+                Spacer(minLength: 0)
+            }
+        }
+    }
+
+    private func compactCoverTop(coverSize: CGFloat, side: CGFloat) -> some View {
+        VStack(spacing: 0) {
+            Spacer(minLength: 8)
+            NexCoverSlot(mode: true)
+                .frame(width: coverSize, height: coverSize)
+            Spacer(minLength: 16)
+            titleRow
+                .padding(.horizontal, side)
+                .padding(.bottom, 14)
+                // Fades out upward when switching back to the lyrics view.
+                .opacity(showCompactCover ? 1 : 0)
+                .offset(y: showCompactCover ? 0 : -12)
+        }
+        .padding(.top, 52)
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+    }
+
+    private func topBar(compact: Bool) -> some View {
         HStack(spacing: 0) {
             Button(action: { model.store.toggleExpanded() }) {
                 HStack(spacing: 6) {
@@ -2189,12 +2606,55 @@ struct NexNowPlayingView: View {
             .buttonStyle(.plain)
             .help("Close Now Playing")
             Spacer(minLength: 0)
+            if !compact {
+                lyricsTogglesPill(compact: false)
+            }
         }
         .padding(.leading, 80)
         .padding(.trailing, 14)
         .padding(.top, 10)
         .frame(height: 48)
         .background(NexWindowDragArea())
+    }
+
+    private func lyricsTogglesPill(compact: Bool) -> some View {
+        HStack(spacing: 2) {
+            topBarToggle(icon: "translate", isOn: showTranslations, help: "Show Translations") {
+                showTranslations.toggle()
+            }
+            topBarToggle(
+                icon: "quote.bubble",
+                isOn: compact ? !showCompactCover : showLyrics,
+                help: "Show Lyrics"
+            ) {
+                if compact {
+                    // Compact layout: behaves exactly like tapping the cover,
+                    // toggling between the cover view and the lyrics view.
+                    withAnimation(.smooth(duration: 0.3)) {
+                        showCompactCover.toggle()
+                        showLyrics = !showCompactCover
+                        compactControlsHidden = false
+                    }
+                } else {
+                    showLyrics.toggle()
+                }
+            }
+        }
+        .modifier(NexToolbarPill())
+    }
+
+    private func topBarToggle(icon: String, isOn: Bool, help: String, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Image(systemName: icon)
+                .font(.system(size: 13, weight: .semibold))
+                .foregroundStyle(isOn ? Color.white : Color.white.opacity(0.45))
+                .frame(width: 28, height: 28)
+                .background(Circle().fill(Color.white.opacity(isOn ? 0.18 : 0)))
+                .contentShape(Circle())
+        }
+        .buttonStyle(.plain)
+        .animation(.easeOut(duration: 0.15), value: isOn)
+        .help(help)
     }
 
     private func leftPanel(coverSize: CGFloat) -> some View {
@@ -2211,7 +2671,8 @@ struct NexNowPlayingView: View {
                 dragging: model.draggingSeek
             )
             .shadow(color: .black.opacity(0.38), radius: 24, x: 0, y: 14)
-            .padding(.bottom, 24)
+            .frame(maxWidth: .infinity)
+            .padding(.bottom, 48)
             titleRow
                 .padding(.bottom, 16)
             progressSection
@@ -2219,10 +2680,9 @@ struct NexNowPlayingView: View {
             transportRow
                 .padding(.bottom, 16)
             volumeRow
-            Spacer(minLength: 8)
+            Spacer(minLength: 16)
         }
-        .padding(.horizontal, 28)
-        .padding(.top, 48)
+        .padding(.top, 56)
     }
 
     private var titleRow: some View {
@@ -2238,23 +2698,34 @@ struct NexNowPlayingView: View {
                     .lineLimit(1)
             }
             Spacer(minLength: 8)
-            Button(action: {
-                NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: track.id)])
-            }) {
-                Image(systemName: "ellipsis")
-                    .font(.system(size: 15, weight: .semibold))
-                    .foregroundStyle(.white.opacity(0.72))
-                    .frame(width: 28, height: 28)
-                    .contentShape(Rectangle())
-            }
-            .buttonStyle(.plain)
-            .help("Show in Finder")
+            trackMenuButton
         }
     }
 
+    private var trackMenuButton: some View {
+        Button(action: {
+            NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: track.id)])
+        }) {
+            Image(systemName: "ellipsis")
+                .font(.system(size: 15, weight: .semibold))
+                .foregroundStyle(.white.opacity(0.72))
+                .frame(width: 28, height: 28)
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .help("Show in Finder")
+    }
+
     private var progressSection: some View {
-        VStack(spacing: 6) {
-            Slider(value: seekBinding, in: 0...max(1, model.duration), onEditingChanged: { editing in
+        NexElasticSlider(
+            value: seekBinding,
+            range: 0...max(1, model.duration),
+            labelLocation: .bottom,
+            // Small horizontal growth keeps the track just inside the
+            // column's edges when collapsed and expands flush on hover.
+            growth: 2,
+            maxStretch: 0,
+            onEditingChanged: { editing in
                 if editing {
                     if !model.draggingSeek {
                         model.seekDraft = model.displayPosition
@@ -2266,74 +2737,139 @@ struct NexNowPlayingView: View {
                     model.beginSeek(target)
                     model.seek(target)
                 }
-            })
-            .tint(.white.opacity(0.95))
-            .disabled(model.duration <= 0)
-            HStack {
+            },
+            leadingLabel: {
                 Text(nexFormatTime(model.displayPosition))
-                    .font(.system(size: 11).monospacedDigit())
-                    .foregroundStyle(.white.opacity(0.55))
-                Spacer()
+                    .font(.system(size: 11, weight: .medium).monospacedDigit())
+                    .padding(.top, 6)
+            },
+            trailingLabel: {
                 Text(remainingText)
-                    .font(.system(size: 11).monospacedDigit())
-                    .foregroundStyle(.white.opacity(0.55))
+                    .font(.system(size: 11, weight: .medium).monospacedDigit())
+                    .padding(.top, 6)
             }
-        }
+        )
+        .frame(height: 44, alignment: .top)
+        .opacity(model.duration > 0 ? 1 : 0.5)
+        .allowsHitTesting(model.duration > 0)
     }
 
     private var transportRow: some View {
         HStack(spacing: 0) {
-            iconButton(symbol: "shuffle", active: model.shuffle, help: model.shuffle ? "Shuffle On" : "Shuffle Off", size: 14) {
-                model.store.cycleShuffle()
+            shuffleButton
+            Spacer(minLength: 12)
+            HStack(spacing: 30) {
+                Button(action: {
+                    backwardTrigger += 1
+                    model.store.previousTrack()
+                }) {
+                    NexForwardLabel(size: 34, trigger: backwardTrigger)
+                        .scaleEffect(x: -1)
+                        .foregroundStyle(.white)
+                }
+                .buttonStyle(NexPlayerButtonStyle(size: 48))
+                .help("Previous Track")
+
+                playButton
+
+                Button(action: {
+                    forwardTrigger += 1
+                    model.store.nextTrack()
+                }) {
+                    NexForwardLabel(size: 34, trigger: forwardTrigger)
+                        .foregroundStyle(.white)
+                }
+                .buttonStyle(NexPlayerButtonStyle(size: 48))
+                .help("Next Track")
             }
-            Spacer(minLength: 6)
-            iconButton(symbol: "backward.fill", active: true, help: "Previous Track", size: 19) {
-                model.store.previousTrack()
-            }
-            Spacer(minLength: 8)
-            Button(action: { model.store.togglePlay() }) {
-                Image(systemName: model.playing ? "pause.fill" : "play.fill")
-                    .font(.system(size: 30, weight: .semibold))
-                    .foregroundStyle(.white)
-                    .frame(width: 52, height: 52)
-                    .contentShape(Rectangle())
-            }
-            .buttonStyle(.plain)
-            .help(model.playing ? "Pause" : "Play")
-            Spacer(minLength: 8)
-            iconButton(symbol: "forward.fill", active: true, help: "Next Track", size: 19) {
-                model.store.nextTrack()
-            }
-            Spacer(minLength: 6)
-            iconButton(symbol: model.repeatMode == "one" ? "repeat.1" : "repeat", active: model.repeatMode != "off", help: repeatHelp, size: 14) {
-                model.store.cycleRepeat()
-            }
+            Spacer(minLength: 12)
+            repeatButton
         }
         .padding(.horizontal, 2)
     }
 
-    private func iconButton(symbol: String, active: Bool, help: String, size: CGFloat, action: @escaping () -> Void) -> some View {
-        Button(action: action) {
-            Image(systemName: symbol)
-                .font(.system(size: size, weight: .semibold))
-                .foregroundStyle(active ? Color.white : Color.white.opacity(0.5))
-                .frame(width: 34, height: 34)
-                .contentShape(Rectangle())
+    private var playButton: some View {
+        // Driven by explicit transactions rather than `.animation(value:)` so
+        // the press-down scale and the release morph are independent: the
+        // symbol swap starts together with the scale-back instead of queueing
+        // behind it.
+        Image(systemName: model.playing ? "pause.fill" : "play.fill")
+            .font(.system(size: 34))
+            .foregroundStyle(.white)
+            .contentTransition(.symbolEffect(.replace))
+            .frame(width: 54, height: 54)
+            .background(
+                Circle()
+                    .fill(Color.white.opacity(playCircle ? 0.16 : 0))
+            )
+            .scaleEffect(playPressed ? 0.85 : 1)
+            .contentShape(Circle())
+            .gesture(
+                DragGesture(minimumDistance: 0)
+                    .onChanged { _ in
+                        guard !playPressed else { return }
+                        withAnimation(.easeOut(duration: 0.15)) { playPressed = true }
+                        withAnimation(.easeOut(duration: 0.1)) { playCircle = true }
+                    }
+                    .onEnded { _ in
+                        guard playPressed else { return }
+                        withAnimation(.easeOut(duration: 0.15)) { playPressed = false }
+                        withAnimation(.easeInOut(duration: 0.08)) { model.store.togglePlay() }
+                        DispatchQueue.main.asyncAfter(deadline: .now() + 0.2) {
+                            withAnimation(.easeOut(duration: 0.2)) { playCircle = false }
+                        }
+                    }
+            )
+            .help(model.playing ? "Pause" : "Play")
+    }
+
+    private var shuffleButton: some View {
+        Button(action: { model.store.cycleShuffle() }) {
+            Image(systemName: "shuffle")
+                .font(.system(size: 17, weight: .semibold))
+                .foregroundStyle(model.shuffle ? Color.white : Color.white.opacity(0.5))
+                .symbolEffect(.bounce, value: model.shuffle)
         }
-        .buttonStyle(.plain)
-        .help(help)
+        .buttonStyle(NexPlayerButtonStyle(size: 36))
+        .animation(.easeInOut(duration: 0.2), value: model.shuffle)
+        .help(model.shuffle ? "Shuffle On" : "Shuffle Off")
+    }
+
+    private var repeatButton: some View {
+        Button(action: { model.store.cycleRepeat() }) {
+            Image(systemName: model.repeatMode == "one" ? "repeat.1" : "repeat")
+                .font(.system(size: 17, weight: .semibold))
+                .foregroundStyle(model.repeatMode != "off" ? Color.white : Color.white.opacity(0.5))
+                .contentTransition(.symbolEffect(.replace))
+                .symbolEffect(.bounce, value: model.repeatMode)
+        }
+        .buttonStyle(NexPlayerButtonStyle(size: 36))
+        .animation(.easeInOut(duration: 0.2), value: model.repeatMode)
+        .help(repeatHelp)
     }
 
     private var volumeRow: some View {
-        HStack(spacing: 10) {
-            Image(systemName: "speaker.fill")
-                .font(.system(size: 11))
-                .foregroundStyle(.white.opacity(0.55))
-            Slider(value: volumeBinding, in: 0...1)
-                .tint(.white.opacity(0.85))
-            Image(systemName: "speaker.wave.2.fill")
-                .font(.system(size: 12))
-                .foregroundStyle(.white.opacity(0.6))
+        NexElasticSlider(
+            value: volumeBinding,
+            range: 0...1,
+            labelLocation: .side,
+            activeHeight: 12,
+            hoverHeight: 12,
+            maxStretch: 10,
+            leadingLabel: {
+                Image(systemName: "speaker.fill")
+                    .symbolEffect(.bounce, value: minVolumeTrigger)
+            },
+            trailingLabel: {
+                Image(systemName: "speaker.wave.3.fill")
+                    .symbolEffect(.bounce, value: maxVolumeTrigger)
+            }
+        )
+        .font(.system(size: 14))
+        .frame(height: 40)
+        .onChange(of: model.volume) { _, volume in
+            if volume <= 0 { minVolumeTrigger.toggle() }
+            if volume >= 1 { maxVolumeTrigger.toggle() }
         }
     }
 }
@@ -2346,13 +2882,25 @@ struct NexContentView: View {
     let emit: NexEmitCallback?
 
     var body: some View {
-        ZStack(alignment: .bottom) {
-            NexSectionContent(model: model, ctx: ctx, emit: emit)
-            NexPlayerBar(model: model, track: model.currentTrack, ctx: ctx, emit: emit)
-                .padding(.horizontal, 18)
-                .padding(.bottom, 14)
+        ZStack {
+            ZStack(alignment: .bottom) {
+                NexSectionContent(model: model, ctx: ctx, emit: emit)
+                NexPlayerBar(model: model, track: model.currentTrack, ctx: ctx, emit: emit)
+                    .padding(.horizontal, 18)
+                    .padding(.bottom, 14)
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .overlay(alignment: .top) {
+            // The progressive blur under the title bar: strongest at the top
+            // and fading to clear at the bar's bottom edge.
+            if model.windowBackground {
+                NexVariableBlurBackdrop()
+                    .frame(height: 52)
+                    .allowsHitTesting(false)
+            }
+        }
         .background(NexWindowBackground(enabled: model.windowBackground, dark: model.dark))
         .ignoresSafeArea()
         .environment(\.colorScheme, model.dark ? .dark : .light)

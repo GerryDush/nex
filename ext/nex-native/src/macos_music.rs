@@ -24,6 +24,8 @@ unsafe extern "C" {
     fn nex_music_content_update(view: *mut c_void, json: *const c_char);
     fn nex_music_nowplaying_new(ctx: *mut c_void, emit: EmitFn) -> *mut c_void;
     fn nex_music_nowplaying_update(view: *mut c_void, json: *const c_char);
+    fn nex_music_search_new(ctx: *mut c_void, emit: EmitFn) -> *mut c_void;
+    fn nex_music_search_update(view: *mut c_void, json: *const c_char);
 }
 
 extern "C" fn emit_event(ctx: *mut c_void, name: *const c_char, json: *const c_char) {
@@ -50,6 +52,7 @@ enum Kind {
     Sidebar,
     Content,
     NowPlaying,
+    Search,
 }
 
 struct SwiftComponent {
@@ -93,6 +96,7 @@ fn make(kind: Kind, context: ComponentContext) -> Box<dyn NativeComponent> {
         Kind::Sidebar => (unsafe { nex_music_sidebar_new(ctx_ptr, emit_event) }, nex_music_sidebar_update as UpdateFn),
         Kind::Content => (unsafe { nex_music_content_new(ctx_ptr, emit_event) }, nex_music_content_update as UpdateFn),
         Kind::NowPlaying => (unsafe { nex_music_nowplaying_new(ctx_ptr, emit_event) }, nex_music_nowplaying_update as UpdateFn),
+        Kind::Search => (unsafe { nex_music_search_new(ctx_ptr, emit_event) }, nex_music_search_update as UpdateFn),
     };
     // SAFETY: Swift returns a retained NSHostingView (an NSView).
     let view = unsafe { Retained::<NSView>::from_raw(raw.cast::<NSView>()) }.expect("a SwiftUI hosting view");
@@ -114,4 +118,6 @@ pub fn register(components: &Components) {
     components.register("nex/music-content", content);
     let nowplaying: ComponentFactory = Rc::new(|ctx| make(Kind::NowPlaying, ctx));
     components.register("nex/music-nowplaying", nowplaying);
+    let search: ComponentFactory = Rc::new(|ctx| make(Kind::Search, ctx));
+    components.register("nex/music-search", search);
 }

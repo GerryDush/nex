@@ -2,7 +2,8 @@
 // content while open, driven by the same Swift store as the content.
 
 import { appearance } from "../state/appearance";
-import { applyNowPlaying, applyToast } from "./macShell";
+import { musicSidebarOpen } from "../state/ui";
+import { applyNowPlaying, applySearchOpen, applyToast } from "./macShell";
 import { NativeMusicNowPlaying, nativeContentTheme } from "./native";
 
 export function MusicNowPlayingOverlay() {
@@ -10,11 +11,13 @@ export function MusicNowPlayingOverlay() {
     <NativeMusicNowPlaying
       testID="music-nowplaying"
       class="flex-1 w-full"
+      sidebarOpen={musicSidebarOpen()}
       dark={appearance() === "dark"}
       windowBackground={true}
       theme={nativeContentTheme()}
       onToast={applyToast}
       onNowPlaying={applyNowPlaying}
+      onSearchOpen={applySearchOpen}
     />
   );
 }

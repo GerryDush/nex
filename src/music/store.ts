@@ -57,15 +57,6 @@ const LIBRARY_KEY = "nex.music.library.v1";
 const PLAYER_KEY = "nex.music.player.v1";
 
 export const tracks = signal<Track[]>([]);
-export const trackQuery = signal("");
-
-/** The tracks the sidebar lists: those matching the search, in library order. */
-export const visibleTracks = computed(() => {
-  const q = trackQuery().trim().toLowerCase();
-  const all = tracks();
-  if (!q) return all;
-  return all.filter((t) => `${t.title} ${t.artist} ${t.album} ${t.path}`.toLowerCase().includes(q));
-});
 
 export type MusicSection = "discover" | "songs" | "albums" | "artists";
 

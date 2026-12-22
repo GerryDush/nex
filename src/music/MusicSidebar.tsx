@@ -5,27 +5,18 @@
 import { List, platform, signal, Text, View } from "nsh";
 import { appearance } from "../state/appearance";
 import { musicSidebarOpen } from "../state/ui";
-import { colorTransition, Icon, IconButton, SearchField, selectedGlass } from "../ui";
+import { colorTransition, Icon, IconButton, selectedGlass } from "../ui";
 import { trackGradient } from "./art";
 import { NativeMusicSidebar } from "./native";
 import { setMusicSidebarOpen } from "./sidebar";
-import {
-  currentTrackId,
-  isPlaying,
-  playTrack,
-  removeTrack,
-  trackQuery,
-  tracks,
-  visibleTracks,
-  type Track,
-} from "./store";
+import { currentTrackId, isPlaying, playTrack, removeTrack, tracks, type Track } from "./store";
 
 function NativeSidebar() {
   return (
     <NativeMusicSidebar
       testID="music-sidebar"
       class="h-full"
-      style={{ width: 260 }}
+      style={{ width: 220 }}
       dark={appearance() === "dark"}
       onToggleSidebar={() => setMusicSidebarOpen(false)}
     />
@@ -106,33 +97,22 @@ function FallbackSidebar() {
     <View
       testID="music-sidebar"
       class="h-full flex-col border-r border-sidebar-border bg-sidebar"
-      style={{ width: 260 }}
+      style={{ width: 220 }}
     >
-      <View class="px-3 pt-3 pb-2">
-        <SearchField
-          testID="music-search"
-          value={trackQuery()}
-          onChange={(v) => trackQuery.set(v)}
-          placeholder="Search Music"
-          label="Search music"
-          variant="sidebar"
-        />
-      </View>
-
-      <View class="flex-row items-center px-4 pt-1 pb-2">
+      <View class="flex-row items-center px-4 pt-3 pb-2">
         <Text class="flex-1 text-[11px] font-semibold text-fg-secondary">Songs</Text>
         <Text testID="music-track-count" class="text-[11px] text-fg-muted">
           {tracks().length}
         </Text>
       </View>
 
-      {visibleTracks().length === 0 ? (
-        <LibraryEmpty searching={tracks().length > 0} />
+      {tracks().length === 0 ? (
+        <LibraryEmpty searching={false} />
       ) : (
         <List
           class="flex-1"
           testID="music-library-list"
-          each={visibleTracks()}
+          each={tracks()}
           keyExtractor={(t) => t.id}
           estimatedItemSize={58}
         >

@@ -122,8 +122,9 @@ final class NexMusicStore: ObservableObject {
     ]
 
     @Published var tracks: [NexTrack] = []
-    @Published var query: String = ""
     @Published var section: String = "discover"
+    @Published var searchOpen = false
+    @Published var searchQuery = ""
     @Published var selectedAlbum: String? = nil
     @Published var selectedArtist: String? = nil
     @Published var currentId: String? = nil
@@ -484,9 +485,30 @@ final class NexMusicStore: ObservableObject {
         }
     }
 
-    // MARK: Sections and expansion
+    // MARK: Search, sections and expansion
+
+    func openSearch() {
+        if !searchQuery.isEmpty { searchQuery = "" }
+        if !searchOpen {
+            searchOpen = true
+            NexShell.shared.emit("searchOpen", true)
+        }
+    }
+
+    func closeSearch() {
+        // Keep the query while the overlay fades out; openSearch resets it.
+        if searchOpen {
+            searchOpen = false
+            NexShell.shared.emit("searchOpen", false)
+        }
+    }
+
+    func toggleSearch() {
+        if searchOpen { closeSearch() } else { openSearch() }
+    }
 
     func setSection(_ value: String) {
+        closeSearch()
         if section != value { section = value }
         selectedAlbum = nil
         selectedArtist = nil

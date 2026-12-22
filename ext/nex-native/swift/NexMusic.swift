@@ -113,43 +113,6 @@ private final class NexEffectView: NSVisualEffectView {
     override func hitTest(_ point: NSPoint) -> NSView? { nil }
 }
 
-/// The translucent material of the title bar floating over the content:
-/// `.withinWindow` blends with the content scrolling beneath it.
-struct NexTitleBarBackground: View {
-    let enabled: Bool
-    let dark: Bool
-
-    var body: some View {
-        if enabled {
-            if #available(macOS 26.0, *) {
-                // The scrolling content's soft edge effect draws the blur
-                // under the bar; the bar itself stays clear.
-                Color.clear
-            } else {
-                NexTitleBarMaterial(dark: dark).ignoresSafeArea()
-            }
-        } else {
-            Color.clear
-        }
-    }
-}
-
-private struct NexTitleBarMaterial: NSViewRepresentable {
-    let dark: Bool
-
-    func makeNSView(context: Context) -> NSVisualEffectView {
-        let view = NexEffectView()
-        view.material = .headerView
-        view.blendingMode = .withinWindow
-        view.state = .followsWindowActiveState
-        return view
-    }
-
-    func updateNSView(_ view: NSVisualEffectView, context: Context) {
-        view.appearance = NSAppearance(named: dark ? .darkAqua : .aqua)
-    }
-}
-
 struct NexWindowBackground: View {
     let enabled: Bool
     let dark: Bool
@@ -160,61 +123,6 @@ struct NexWindowBackground: View {
                 .ignoresSafeArea()
         } else {
             Color.clear
-        }
-    }
-}
-
-/// The system's search field (NSSearchField), bound to `text`.
-struct NexSearchField: NSViewRepresentable {
-    @Binding var text: String
-    let placeholder: String
-    let dark: Bool
-
-    func makeNSView(context: Context) -> NSSearchField {
-        let field = NSSearchField()
-        field.placeholderString = placeholder
-        field.controlSize = .regular
-        field.font = NSFont.systemFont(ofSize: 13)
-        field.sendsSearchStringImmediately = true
-        field.sendsWholeSearchString = false
-        field.delegate = context.coordinator
-        field.target = context.coordinator
-        field.action = #selector(Coordinator.changed(_:))
-        field.appearance = NSAppearance(named: dark ? .darkAqua : .aqua)
-        return field
-    }
-
-    func updateNSView(_ field: NSSearchField, context: Context) {
-        context.coordinator.parent = self
-        if field.stringValue != text {
-            field.stringValue = text
-        }
-        field.placeholderString = placeholder
-        field.appearance = NSAppearance(named: dark ? .darkAqua : .aqua)
-    }
-
-    func makeCoordinator() -> Coordinator {
-        Coordinator(self)
-    }
-
-    final class Coordinator: NSObject, NSSearchFieldDelegate {
-        var parent: NexSearchField
-
-        init(_ parent: NexSearchField) {
-            self.parent = parent
-        }
-
-        @objc func changed(_ sender: NSSearchField) {
-            if parent.text != sender.stringValue {
-                parent.text = sender.stringValue
-            }
-        }
-
-        func controlTextDidChange(_ notification: Notification) {
-            guard let field = notification.object as? NSSearchField else { return }
-            if parent.text != field.stringValue {
-                parent.text = field.stringValue
-            }
         }
     }
 }
@@ -314,6 +222,55 @@ struct NexFloatingGlass: ViewModifier {
     }
 }
 
+/// The floating liquid-glass (or solid, on older systems) panel of overlays
+/// such as the music search panel.
+struct NexPanelGlass: ViewModifier {
+    let corner: CGFloat
+    let cardHex: String
+    let separatorHex: String
+
+    func body(content: Content) -> some View {
+        let shape = RoundedRectangle(cornerRadius: corner, style: .continuous)
+        if #available(macOS 26.0, *) {
+            content
+                .glassEffect(.regular, in: shape)
+                .shadow(color: Color.black.opacity(0.28), radius: 22, x: 0, y: 10)
+        } else {
+            content
+                .background(Color(hex: cardHex), in: shape)
+                .overlay(shape.strokeBorder(Color(hex: separatorHex).opacity(0.8), lineWidth: 0.5))
+                .shadow(color: Color.black.opacity(0.28), radius: 22, x: 0, y: 10)
+        }
+    }
+}
+
+/// The separate floating liquid-glass capsule of the search field.
+struct NexSearchFieldGlass: ViewModifier {
+    let dark: Bool
+
+    func body(content: Content) -> some View {
+        if #available(macOS 26.0, *) {
+            content
+                .glassEffect(.regular, in: Capsule())
+                .overlay(
+                    Capsule()
+                        .strokeBorder(Color.white.opacity(dark ? 0.18 : 0.45), lineWidth: 0.8)
+                )
+                .shadow(color: Color.black.opacity(0.24), radius: 16, x: 0, y: 8)
+        } else {
+            content
+                .background(.ultraThinMaterial, in: Capsule())
+                .overlay(
+                    Capsule()
+                        .strokeBorder(Color.primary.opacity(0.16), lineWidth: 0.8)
+                )
+                .shadow(color: Color.black.opacity(0.24), radius: 16, x: 0, y: 8)
+        }
+    }
+}
+
+
+
 // MARK: - Tracks
 
 struct NexTrack: Identifiable, Equatable {
@@ -354,12 +311,66 @@ final class NexTitleBarModel: ObservableObject {
         store.$tracks
             .sink { [weak self] _ in self?.objectWillChange.send() }
             .store(in: &cancellables)
+        store.$section
+            .sink { [weak self] _ in self?.objectWillChange.send() }
+            .store(in: &cancellables)
+        store.$selectedAlbum
+            .sink { [weak self] _ in self?.objectWillChange.send() }
+            .store(in: &cancellables)
+        store.$selectedArtist
+            .sink { [weak self] _ in self?.objectWillChange.send() }
+            .store(in: &cancellables)
+    }
+
+    var title: String {
+        switch store.section {
+        case "songs":
+            return "Songs"
+        case "albums":
+            if let id = store.selectedAlbum,
+               let album = nexBuildAlbums(store.tracks).first(where: { $0.id == id }) {
+                return album.title
+            }
+            return "Albums"
+        case "artists":
+            if let id = store.selectedArtist,
+               let artist = nexBuildArtists(store.tracks).first(where: { $0.id == id }) {
+                return artist.name
+            }
+            return "Artists"
+        default:
+            return "Discover"
+        }
     }
 
     var subtitle: String {
-        let count = store.tracks.count
-        if count == 0 { return "Local Library" }
-        return "\(count) \(count == 1 ? "song" : "songs") in your library"
+        let tracks = store.tracks
+        switch store.section {
+        case "songs":
+            let count = tracks.count
+            return "\(count) \(count == 1 ? "song" : "songs")"
+        case "albums":
+            if let id = store.selectedAlbum,
+               let album = nexBuildAlbums(tracks).first(where: { $0.id == id }) {
+                let count = album.tracks.count
+                return "\(album.artist) · \(count) \(count == 1 ? "song" : "songs")"
+            }
+            let albums = nexBuildAlbums(tracks)
+            let count = albums.count
+            return "\(count) \(count == 1 ? "album" : "albums")"
+        case "artists":
+            if let id = store.selectedArtist,
+               let artist = nexBuildArtists(tracks).first(where: { $0.id == id }) {
+                let count = artist.tracks.count
+                return "\(count) \(count == 1 ? "song" : "songs")"
+            }
+            let artists = nexBuildArtists(tracks)
+            let count = artists.count
+            return "\(count) \(count == 1 ? "artist" : "artists")"
+        default:
+            if tracks.isEmpty { return "Local Library" }
+            return "Music from your library"
+        }
     }
 
     func update(json: String) {
@@ -383,8 +394,8 @@ struct NexTitleBarView: View {
                 }
             }
             VStack(alignment: .leading, spacing: 1) {
-                Text("Music")
-                    .font(.system(size: 13, weight: .bold))
+                Text(model.title)
+                    .font(.system(size: 17, weight: .bold))
                     .lineLimit(1)
                 Text(model.subtitle)
                     .font(.system(size: 11))
@@ -404,10 +415,15 @@ struct NexTitleBarView: View {
                 .modifier(NexToolbarPill())
                 HStack(spacing: 0) {
                     NexToolbarButton(symbol: "terminal", help: "Terminal View") {
+                        model.store.closeSearch()
                         nexEmit(ctx, emit, "terminal")
                     }
                     NexToolbarButton(symbol: "gearshape", help: "Settings") {
+                        model.store.closeSearch()
                         nexEmit(ctx, emit, "settings")
+                    }
+                    NexToolbarButton(symbol: "magnifyingglass", help: "Search Music") {
+                        model.store.toggleSearch()
                     }
                 }
                 .modifier(NexToolbarPill())
@@ -417,7 +433,6 @@ struct NexTitleBarView: View {
         .padding(.trailing, 10)
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .background(NexWindowDragArea())
-        .background(NexTitleBarBackground(enabled: model.windowBackground, dark: model.dark))
         .ignoresSafeArea()
         .environment(\.colorScheme, model.dark ? .dark : .light)
         .preferredColorScheme(model.dark ? .dark : .light)
@@ -464,16 +479,6 @@ struct NexSidebarView: View {
     let ctx: UnsafeMutableRawPointer?
     let emit: NexEmitCallback?
 
-    private var selection: Binding<String?> {
-        Binding(
-            get: { model.section },
-            set: { newValue in
-                guard let value = newValue, value != model.section else { return }
-                model.store.setSection(value)
-            }
-        )
-    }
-
     var body: some View {
         VStack(spacing: 0) {
             HStack(spacing: 0) {
@@ -485,17 +490,32 @@ struct NexSidebarView: View {
             .padding(.leading, 80)
             .frame(height: 52)
 
-            List(selection: selection) {
+            VStack(spacing: 2) {
                 ForEach(nexMenuItems) { item in
-                    Label(item.title, systemImage: item.symbol)
-                        .font(.system(size: 13, weight: model.section == item.id ? .medium : .regular))
-                        .tag(item.id)
-                        .listRowSeparator(.hidden)
-                        .listRowInsets(EdgeInsets(top: 3, leading: 8, bottom: 3, trailing: 8))
+                    let selected = model.section == item.id
+                    Button(action: { model.store.setSection(item.id) }) {
+                        HStack(spacing: 8) {
+                            Image(systemName: item.symbol)
+                                .font(.system(size: 13))
+                                .frame(width: 18)
+                            Text(item.title)
+                                .font(.system(size: 13, weight: selected ? .semibold : .regular))
+                            Spacer(minLength: 0)
+                        }
+                        .foregroundStyle(Color.primary)
+                        .padding(.horizontal, 10)
+                        .frame(height: 30)
+                        .contentShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+                        .background(
+                            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                .fill(Color.primary.opacity(selected ? 0.12 : 0))
+                        )
+                    }
+                    .buttonStyle(.plain)
                 }
             }
-            .listStyle(.sidebar)
-            .scrollContentBackground(.hidden)
+            .padding(.horizontal, 8)
+            Spacer(minLength: 0)
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .background(NexVisualEffect(material: .sidebar, dark: model.dark).ignoresSafeArea())

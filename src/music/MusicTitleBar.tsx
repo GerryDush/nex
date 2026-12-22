@@ -12,6 +12,7 @@ import { musicSidebarOpen, ownWindowControls, windowMaximized, workspaceView } f
 import { glassOn, IconButton, PillDivider, ToolbarPill, WindowControls } from "../ui";
 import { NativeMusicTitleBar } from "./native";
 import { setMusicSidebarOpen } from "./sidebar";
+import { openMusicSearch } from "./search";
 import { importMusicFiles, importMusicFolder, tracks } from "./store";
 
 export function musicSubtitle(): string {
@@ -91,6 +92,13 @@ function FallbackTitleBar() {
                 testID="music-settings"
                 label="Settings"
                 onPress={() => openSettings()}
+              />
+              <IconButton
+                variant="toolbar"
+                icon="search"
+                testID="music-search"
+                label="Search Music"
+                onPress={() => openMusicSearch()}
               />
             </ToolbarGroup>
           </ToolbarPill>

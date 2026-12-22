@@ -8,6 +8,26 @@ import type { NativeMusicNowPlaying, NativeMusicToast } from "./native";
 /** Whether Swift's music store has Now Playing open on a track. */
 export const macNowPlayingVisible = signal(false);
 
+/** Whether the full-window Swift search overlay should stay mounted. */
+export const macSearchMounted = signal(false);
+let searchUnmountTimer: ReturnType<typeof setTimeout> | null = null;
+
+export function applySearchOpen(open: boolean | null | undefined): void {
+  if (searchUnmountTimer != null) {
+    clearTimeout(searchUnmountTimer);
+    searchUnmountTimer = null;
+  }
+  if (open === true) {
+    macSearchMounted.set(true);
+    return;
+  }
+  // Keep the native view mounted while its blur-out animation finishes.
+  searchUnmountTimer = setTimeout(() => {
+    searchUnmountTimer = null;
+    macSearchMounted.set(false);
+  }, 220);
+}
+
 export function applyNowPlaying(data: NativeMusicNowPlaying | null | undefined): void {
   macNowPlayingVisible.set(!!data && data.expanded === true && data.hasTrack === true);
 }

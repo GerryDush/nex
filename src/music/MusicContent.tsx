@@ -5,7 +5,8 @@
 
 import { platform } from "nsh";
 import { appearance } from "../state/appearance";
-import { applyNowPlaying, applyToast } from "./macShell";
+import { musicSidebarOpen } from "../state/ui";
+import { applyNowPlaying, applySearchOpen, applyToast } from "./macShell";
 import { NativeMusicContent, nativeContentTheme } from "./native";
 import { PlayerContent } from "./PlayerContent";
 
@@ -14,11 +15,13 @@ function NativeContent() {
     <NativeMusicContent
       testID="music-content"
       class="flex-1 w-full"
+      sidebarOpen={musicSidebarOpen()}
       dark={appearance() === "dark"}
       windowBackground={true}
       theme={nativeContentTheme()}
       onToast={applyToast}
       onNowPlaying={applyNowPlaying}
+      onSearchOpen={applySearchOpen}
     />
   );
 }

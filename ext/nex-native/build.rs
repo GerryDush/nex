@@ -9,10 +9,14 @@ use std::process::Command;
 fn main() {
     println!("cargo:rerun-if-changed=swift/NexMusic.swift");
     println!("cargo:rerun-if-changed=swift/NexMusicStore.swift");
+    println!("cargo:rerun-if-changed=swift/NexMusicSearch.swift");
     println!("cargo:rerun-if-changed=swift/NexMusicContent.swift");
     println!("cargo:rerun-if-changed=swift/NexLyricsMetal.swift");
     println!("cargo:rerun-if-changed=swift/NexAudioVisual.swift");
     println!("cargo:rerun-if-changed=swift/NexMusicPlayer.swift");
+    println!("cargo:rerun-if-changed=swift/NexVariableBlur.swift");
+    println!("cargo:rerun-if-changed=swift/NexMarqueeText.swift");
+    println!("cargo:rerun-if-changed=swift/NexForwardLabel.swift");
     println!("cargo:rerun-if-changed=build.rs");
     if env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("macos") {
         return;
@@ -29,10 +33,14 @@ fn main() {
     let sources = [
         manifest.join("swift").join("NexMusic.swift"),
         manifest.join("swift").join("NexMusicStore.swift"),
+        manifest.join("swift").join("NexMusicSearch.swift"),
         manifest.join("swift").join("NexMusicContent.swift"),
         manifest.join("swift").join("NexLyricsMetal.swift"),
         manifest.join("swift").join("NexAudioVisual.swift"),
         manifest.join("swift").join("NexMusicPlayer.swift"),
+        manifest.join("swift").join("NexVariableBlur.swift"),
+        manifest.join("swift").join("NexMarqueeText.swift"),
+        manifest.join("swift").join("NexForwardLabel.swift"),
     ];
     let library = out.join("libnexmusic.a");
     let swiftc = env::var("SWIFTC").unwrap_or_else(|_| "swiftc".into());
@@ -63,6 +71,7 @@ fn main() {
     println!("cargo:rustc-link-lib=framework=Metal");
     println!("cargo:rustc-link-lib=framework=MetalKit");
     println!("cargo:rustc-link-lib=framework=QuartzCore");
+    println!("cargo:rustc-link-lib=framework=CoreImage");
     println!("cargo:rustc-link-lib=framework=CoreText");
     println!("cargo:rustc-link-lib=framework=CoreGraphics");
     println!("cargo:rustc-link-lib=framework=AudioToolbox");

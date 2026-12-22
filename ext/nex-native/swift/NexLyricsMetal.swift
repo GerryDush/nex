@@ -845,6 +845,14 @@ private let nexLyricsMaxZoom: Float = 2.5
 /// and clamped to SDR white elsewhere.
 private let nexLyricsPixelFormat: MTLPixelFormat = .rgba16Float
 
+/// How many seconds before a line ends the scroll aims at the next line
+/// (also drives the background-vocal expansion and sweep rush).
+private let nexLyricsScrollLookAhead: Double = 0.8
+
+/// How long before the early scroll starts the outgoing line's remaining
+/// sweep highlight is rushed to its end.
+private let nexLyricsSweepRushLead: Double = 0.2
+
 final class NexLyricsRenderer: NSObject, MTKViewDelegate {
     private let device: MTLDevice
     private let queue: MTLCommandQueue
@@ -876,6 +884,10 @@ final class NexLyricsRenderer: NSObject, MTKViewDelegate {
     private var blockOpacity: [NexMetalSpring] = []
     private var blockBlur: [NexMetalSpring] = []
     private var hoverAlpha: [NexMetalSpring] = []
+    /// Residual per-line vertical offset while a translation toggle reflows
+    /// the layout; each decays to zero with a spring so lines slide to their
+    /// new heights instead of jumping.
+    private var reflowOffset: [NexMetalSpring] = []
 
     // Each lyric line has its own scroll and scale spring (AMLL's player). On
     // a line change every line gets the same targets, but with a staggered
@@ -884,6 +896,12 @@ final class NexLyricsRenderer: NSObject, MTKViewDelegate {
     private var lineScale: [NexScrollSpring] = []
     private var lineScrollInitialized = false
     private var lastActiveIndex = -2
+    /// Line the scroll is aiming at; runs ahead of the active line so the
+    /// next line arrives in place before its highlight begins.
+    private var lastScrollIndex = -2
+    /// 0...1 progress of rushing the outgoing line's remaining sweep to its
+    /// end before the scroll is allowed to move on.
+    private var sweepRush: [Double] = []
     private var lastScrollTarget: Double = .nan
     private var lastScalePlaying = false
     private var scrollStiffness: Double = 90
@@ -895,6 +913,30 @@ final class NexLyricsRenderer: NSObject, MTKViewDelegate {
 
     /// Called when the user clicks a lyric line to seek to its start time.
     var onSeek: ((Double) -> Void)?
+    /// Called with the raw scroll delta (positive when the lyrics move down,
+    /// towards earlier lines) so the host view can react to scroll direction.
+    var onUserScroll: ((Double) -> Void)?
+
+    /// Fraction of the full window height that sits above the lyrics view
+    /// (the compact layout's header row). The active line is positioned at
+    /// 40% of the full window height, so the focal point shifts up by this
+    /// amount inside the view.
+    var topInsetFraction: Float = 0
+
+    /// Top fade height as a fraction of the view height.
+    var topFadeFraction: Float = 0.09
+
+    /// Y (in view pixels) where the active line sits: 40% of the full window
+    /// height, accounting for a header row above the view.
+    private func focalY(for height: Float) -> Float {
+        let f = min(0.45, max(0, topInsetFraction))
+        return height * max(0.05, (0.40 - f) / max(0.01, 1 - f))
+    }
+
+    /// Whether translation/romanization lines are drawn (and laid out).
+    var showTranslations = true
+    /// Whether the current layout was built with translations included.
+    private var layoutShowTranslations = true
 
     // Manual scroll, following AMLL's ScrollInteractionEngine: wheel/trackpad
     // input offsets the list from the auto-follow position and suspends
@@ -1037,6 +1079,11 @@ final class NexLyricsRenderer: NSObject, MTKViewDelegate {
         return Float(interludeShift.value)
     }
 
+    /// Residual vertical offset of a line during a translation-toggle reflow.
+    private func reflowShift(_ index: Int) -> Float {
+        index >= 0 && index < reflowOffset.count ? Float(reflowOffset[index].value) : 0
+    }
+
     /// Pointer moved over the lyrics (in view points), or left (`nil`).
     func updateHover(point: CGPoint?) {
         hoverPoint = point
@@ -1059,7 +1106,7 @@ final class NexLyricsRenderer: NSObject, MTKViewDelegate {
                 guard block.lineIndex >= 0, block.lineIndex < lines.count, lines[block.lineIndex].start != nil else { continue }
             }
             let scroll = i < lineScroll.count ? Float(lineScroll[i].value) : 0
-            let top = block.topY + blockShift(i) + scroll
+            let top = block.topY + blockShift(i) + scroll + reflowShift(i)
             let bottom = top + block.height
             if yTop >= top - slop && yTop <= bottom + slop {
                 let distance = abs(yTop - (top + bottom) * 0.5)
@@ -1076,6 +1123,7 @@ final class NexLyricsRenderer: NSObject, MTKViewDelegate {
     /// the content should move down (towards earlier lines).
     func handleScroll(deltaY: Double, precise: Bool) {
         guard !lines.isEmpty else { return }
+        onUserScroll?(deltaY)
         let points = precise ? deltaY : deltaY * 40
         let px = points * Double(max(1, lastBackingScale))
         let now = CACurrentMediaTime()
@@ -1104,13 +1152,13 @@ final class NexLyricsRenderer: NSObject, MTKViewDelegate {
         // The line currently occupying the fixed active-line position is the
         // animating state's "current" line, whether or not it is the line the
         // player considers active (e.g. after the user scrolled away).
-        let focalY = Double(view.drawableSize.height) * 0.40
+        let focalPoint = Double(focalY(for: Float(view.drawableSize.height)))
         var fromIndex = -1
         var bestDistance = Double.greatestFiniteMagnitude
         if layout.timed, lineScroll.count == layout.blocks.count {
             for i in layout.blocks.indices {
-                let screenAnchor = Double(layout.blocks[i].anchorY + blockShift(i)) + lineScroll[i].value
-                let distance = abs(screenAnchor - focalY)
+                let screenAnchor = Double(layout.blocks[i].anchorY + blockShift(i) + reflowShift(i)) + lineScroll[i].value
+                let distance = abs(screenAnchor - focalPoint)
                 if distance < bestDistance {
                     bestDistance = distance
                     fromIndex = i
@@ -1287,13 +1335,22 @@ final class NexLyricsRenderer: NSObject, MTKViewDelegate {
     /// Schedules the scroll and scale targets for every line. With `stagger`,
     /// lines that are in or below the viewport get an increasing delay:
     /// 0.05 s per line, decaying by 1/1.05 for the lines after the active one.
-    private func applyScrollTargets(_ scrollTarget: Double, activeIndex: Int, layout: NexLyricsLayout, stagger: Bool) {
+    private func applyScrollTargets(
+        _ scrollTarget: Double,
+        activeIndex: Int,
+        scaleIndex: Int? = nil,
+        layout: NexLyricsLayout,
+        stagger: Bool
+    ) {
+        let focus = scaleIndex ?? activeIndex
         var delay = 0.0
         var baseDelay = staggerBaseDelay
         for i in layout.blocks.indices {
             let lineDelay = stagger ? delay : 0
             lineScroll[i].setTarget(scrollTarget, delay: lineDelay)
-            let scaleTarget = (!playing || i == activeIndex) ? 1.0 : 0.97
+            // The line scale follows the scroll's look-ahead focus so it
+            // shrinks/grows together with the early scroll.
+            let scaleTarget = (!playing || i == focus) ? 1.0 : 0.97
             // AMLL applies the stagger delay only to the vertical position;
             // the line scale spring starts immediately.
             lineScale[i].setTarget(scaleTarget, delay: 0)
@@ -1440,7 +1497,28 @@ final class NexLyricsRenderer: NSObject, MTKViewDelegate {
         } else {
             rawActive = -1
         }
-        let activeIndexPreview = activeInterlude != nil ? -1 : rawActive
+        // Scroll look-ahead: the scroll aims at the next line
+        // `nexLyricsScrollLookAhead` seconds before a line ends, and the
+        // background-vocal layout expansion follows it so the translations
+        // appear together with the early scroll.
+        let scrollIndex: Int
+        if lines.first?.start != nil {
+            let ahead = nexCurrentLyricIndex(lines, position: time + nexLyricsScrollLookAhead)
+            scrollIndex = ahead < 0 ? -1 : min(max(0, ahead), lines.count - 1)
+        } else {
+            scrollIndex = -1
+        }
+        // Rush look-ahead: `nexLyricsSweepRushLead` seconds before the early
+        // scroll, the outgoing line starts finishing its remaining sweep so
+        // the highlight completes as the scroll begins.
+        let rushAheadIndex: Int
+        if lines.first?.start != nil {
+            let ahead = nexCurrentLyricIndex(lines, position: time + nexLyricsScrollLookAhead + nexLyricsSweepRushLead)
+            rushAheadIndex = ahead < 0 ? -1 : min(max(0, ahead), lines.count - 1)
+        } else {
+            rushAheadIndex = -1
+        }
+        let activeIndexPreview = activeInterlude != nil ? -1 : (scrollIndex >= 0 ? scrollIndex : rawActive)
         let hasBackgroundLines = lines.contains { $0.background != nil }
         // Background-vocal height is only kept in the flow while its parent
         // line is active (AMLL toggles `bgWrapperActive`): collapsing it lets
@@ -1450,9 +1528,10 @@ final class NexLyricsRenderer: NSObject, MTKViewDelegate {
             && lines[activeIndexPreview].background != nil
             ? activeIndexPreview : nil
         let backgroundLayoutChanged = layout != nil && layout?.expandedBackgroundLine != expandedBackgroundLine
+        let translationsLayoutChanged = layout != nil && layoutShowTranslations != showTranslations
 
-        if needsLayout || abs(viewportW - layoutWidth) > 0.5 || abs(scale - layoutScale) > 0.01 || backgroundLayoutChanged {
-            rebuildLayout(width: viewportW, height: viewportH, scale: scale, sidePad: sidePadPx, activeIndex: layoutActiveIndex, time: time, expandedBackgroundLine: expandedBackgroundLine)
+        if needsLayout || abs(viewportW - layoutWidth) > 0.5 || abs(scale - layoutScale) > 0.01 || backgroundLayoutChanged || translationsLayoutChanged {
+            rebuildLayout(width: viewportW, height: viewportH, scale: scale, sidePad: sidePadPx, activeIndex: layoutActiveIndex, time: time, expandedBackgroundLine: expandedBackgroundLine, scrollIndex: scrollIndex)
             layoutWidth = viewportW
             layoutScale = scale
             needsLayout = false
@@ -1461,10 +1540,18 @@ final class NexLyricsRenderer: NSObject, MTKViewDelegate {
             // The resize has settled: re-rasterise the glyph textures at the
             // final size (while dragging, the cached ones are reused scaled).
             glyphCache.entries.removeAll()
-            rebuildLayout(width: viewportW, height: viewportH, scale: scale, sidePad: sidePadPx, activeIndex: layoutActiveIndex, time: time, expandedBackgroundLine: expandedBackgroundLine)
+            rebuildLayout(width: viewportW, height: viewportH, scale: scale, sidePad: sidePadPx, activeIndex: layoutActiveIndex, time: time, expandedBackgroundLine: expandedBackgroundLine, scrollIndex: scrollIndex)
             lastRelayoutAt = wall
         }
         guard let layout else { return }
+
+        // Translation-toggle reflow: each line's residual offset springs back
+        // to zero so the list slides into its new heights.
+        if dt > 0 {
+            for i in reflowOffset.indices {
+                reflowOffset[i].step(target: 0, response: 0.34, dampingRatio: 0.86, dt: dt)
+            }
+        }
 
         let interludeJustEnded = wasInInterlude && activeInterlude == nil
         wasInInterlude = activeInterlude != nil
@@ -1542,7 +1629,8 @@ final class NexLyricsRenderer: NSObject, MTKViewDelegate {
             // starting point for the scroll animation.
             resetUserScroll()
         }
-        let targetY = viewportH * 0.40
+        // If the scroll wants to move on to the next line while the current
+        let targetY = focalY(for: viewportH)
         var scrollTarget: Double
         if let interlude = activeInterlude {
             let prevBottom: Double
@@ -1554,7 +1642,10 @@ final class NexLyricsRenderer: NSObject, MTKViewDelegate {
             }
             scrollTarget = Double(targetY) - (prevBottom + interludeHeight * 0.5)
         } else if layout.timed, activeIndex >= 0, activeIndex < layout.blocks.count {
-            scrollTarget = Double(targetY - (layout.blocks[activeIndex].anchorY + blockShift(activeIndex)))
+            // The scroll starts `nexLyricsScrollLookAhead` early; any unswept words on the outgoing
+            // line are rushed to the end at the same time, not before it.
+            let target = scrollIndex >= 0 ? min(scrollIndex, layout.blocks.count - 1) : activeIndex
+            scrollTarget = Double(targetY - (layout.blocks[target].anchorY + blockShift(target)))
         } else {
             scrollTarget = Double(64 * scale)
         }
@@ -1599,6 +1690,7 @@ final class NexLyricsRenderer: NSObject, MTKViewDelegate {
         if lineScroll.count != layout.blocks.count {
             lineScroll = Array(repeating: NexScrollSpring(), count: layout.blocks.count)
             lineScale = Array(repeating: NexScrollSpring(), count: layout.blocks.count)
+            reflowOffset = Array(repeating: NexMetalSpring(), count: layout.blocks.count)
             lineScrollInitialized = false
         } else if let fold = interludeFold {
             for i in layout.blocks.indices where i > fold.anchor {
@@ -1614,7 +1706,7 @@ final class NexLyricsRenderer: NSObject, MTKViewDelegate {
             for i in layout.blocks.indices {
                 activeMix[i].snap(i == from ? 1 : 0)
                 let block = layout.blocks[i]
-                let screenAnchor = block.anchorY + blockShift(i) + Float(lineScroll[i].value)
+                let screenAnchor = block.anchorY + blockShift(i) + Float(lineScroll[i].value) + reflowShift(i)
                 let distPt = abs(screenAnchor - targetY) / max(1, layout.scale)
                 let opacity = Double(min(0.60, max(0.22, 0.56 - distPt * 0.00095)))
                 let blur = i == from ? 0.0 : Double(min(6.0, max(0.9, distPt * 0.022))) * Double(layout.rasterScale)
@@ -1631,7 +1723,7 @@ final class NexLyricsRenderer: NSObject, MTKViewDelegate {
             for i in lineScroll.indices {
                 lineScroll[i].setParams(stiffness: policy.stiffness, damping: policy.damping, mass: scrollMass)
                 lineScroll[i].snap(scrollTarget)
-                let scale = layout.timed ? (i == activeIndex ? 1.0 : 0.97) : 1.0
+                let scale = layout.timed ? (i == scrollIndex ? 1.0 : 0.97) : 1.0
                 lineScale[i].setParams(stiffness: scaleStiffness, damping: scaleDamping, mass: scaleMass)
                 lineScale[i].snap(scale)
             }
@@ -1646,8 +1738,9 @@ final class NexLyricsRenderer: NSObject, MTKViewDelegate {
             }
             let playingChanged = playing != lastScalePlaying
             let lineChanged = activeIndex != lastActiveIndex
-            if lineChanged || abs(scrollTarget - lastScrollTarget) > 0.001 || playingChanged {
-                applyScrollTargets(scrollTarget, activeIndex: activeIndex, layout: layout, stagger: false)
+            let scrollLineChanged = scrollIndex != lastScrollIndex
+            if lineChanged || scrollLineChanged || abs(scrollTarget - lastScrollTarget) > 0.001 || playingChanged {
+                applyScrollTargets(scrollTarget, activeIndex: activeIndex, scaleIndex: scrollIndex, layout: layout, stagger: false)
                 lastScrollTarget = scrollTarget
                 lastScalePlaying = playing
             }
@@ -1671,7 +1764,7 @@ final class NexLyricsRenderer: NSObject, MTKViewDelegate {
             if bigJump {
                 for i in lineScroll.indices {
                     lineScroll[i].snap(scrollTarget)
-                    let scale = layout.timed ? (i == activeIndex ? 1.0 : 0.97) : 1.0
+                    let scale = layout.timed ? (i == scrollIndex ? 1.0 : 0.97) : 1.0
                     lineScale[i].snap(scale)
                 }
                 lastScrollTarget = scrollTarget
@@ -1681,14 +1774,15 @@ final class NexLyricsRenderer: NSObject, MTKViewDelegate {
                 setScrollParams(stiffness: policy.stiffness, damping: policy.damping)
                 let playingChanged = playing != lastScalePlaying
                 let lineChanged = activeIndex != lastActiveIndex
-                if lineChanged || abs(scrollTarget - lastScrollTarget) > 0.001 || playingChanged {
+                let scrollLineChanged = scrollIndex != lastScrollIndex
+                if lineChanged || scrollLineChanged || abs(scrollTarget - lastScrollTarget) > 0.001 || playingChanged {
                     // Only a line change cascades; a viewport resize moves
                     // every line together, so they follow without stagger.
                     // A click seek glides the whole list together as well.
-                    let stagger = layout.timed && lineChanged && activeIndex >= 0
+                    let stagger = layout.timed && (lineChanged || scrollLineChanged) && activeIndex >= 0
                         && activeIndex < layout.blocks.count && !draggingSeek && !playingChanged
                         && !userScrollSuspended
-                    applyScrollTargets(scrollTarget, activeIndex: activeIndex, layout: layout, stagger: stagger)
+                    applyScrollTargets(scrollTarget, activeIndex: activeIndex, scaleIndex: scrollIndex, layout: layout, stagger: stagger)
                     lastScrollTarget = scrollTarget
                     lastScalePlaying = playing
                 }
@@ -1699,9 +1793,13 @@ final class NexLyricsRenderer: NSObject, MTKViewDelegate {
             }
         }
         lastActiveIndex = activeIndex
+        lastScrollIndex = layout.timed ? scrollIndex : -1
         hoveredBlockIndex = hoverPoint.flatMap { blockHit(viewPoint: $0, in: view, requireTimed: false) } ?? -1
         let hovering = hoverPoint != nil
 
+        if sweepRush.count != layout.blocks.count {
+            sweepRush = Array(repeating: 0, count: layout.blocks.count)
+        }
         for i in layout.blocks.indices {
             let block = layout.blocks[i]
             let hoverTarget: Double = i == hoveredBlockIndex ? 1 : 0
@@ -1712,14 +1810,21 @@ final class NexLyricsRenderer: NSObject, MTKViewDelegate {
             }
             if !layout.timed { continue }
             let isActive = i == activeIndex
-            // Background vocals use AMLL's 0.3s opacity transition, independent
-            // of the main line's highlight mix (which switches immediately).
+            // The line at the scroll focus (the current line) is highlighted
+            // as it scrolls in, so it doesn't sit dim after arriving and wait
+            // for its start time. A line that still carries highlight after
+            // losing focus fades it out quickly.
+            let isFocused = activeIndex >= 0 && i == scrollIndex
+            let highlightLeaving = isActive && !isFocused && activeMix[i].value > 0.001
+            // Background vocals use AMLL's 0.3s opacity transition and follow
+            // the scroll's look-ahead focus, so they fade in/out together with
+            // the early scroll and line scale.
             if dt <= 0 || snapVisuals {
-                bgAlpha[i].snap(isActive ? 1 : 0)
+                bgAlpha[i].snap(isFocused ? 1 : 0)
             } else {
-                bgAlpha[i].step(target: isActive ? 1 : 0, response: 0.30, dampingRatio: 1.0, dt: dt)
+                bgAlpha[i].step(target: isFocused ? 1 : 0, response: 0.30, dampingRatio: 1.0, dt: dt)
             }
-            let screenAnchor = block.anchorY + blockShift(i) + Float(lineScroll[i].value)
+            let screenAnchor = block.anchorY + blockShift(i) + Float(lineScroll[i].value) + reflowShift(i)
             let distPx = abs(screenAnchor - targetY)
             let distPt = distPx / max(1, layout.scale)
             // The active line is drawn by the sweep pass with full brightness;
@@ -1730,8 +1835,8 @@ final class NexLyricsRenderer: NSObject, MTKViewDelegate {
             // Hovering the lyrics removes the blur from every line (AMLL's
             // `.amll-lyric-player:hover .lyricLine { filter: unset }`), and
             // scrubbing the progress bar keeps all lines sharp too.
-            let targetBlur = (isActive || hovering || draggingSeek) ? 0.0 : Double(min(6.0, max(0.9, distPt * 0.022))) * Double(layout.rasterScale)
-            let targetMix: Double = isActive ? 1.0 : 0.0
+            let targetBlur = (isFocused || hovering || draggingSeek) ? 0.0 : Double(min(6.0, max(0.9, distPt * 0.022))) * Double(layout.rasterScale)
+            let targetMix: Double = isFocused ? 1.0 : 0.0
             // Scrubbing the progress bar lets the outgoing line fade back to
             // the normal colour; the incoming line switches highlight directly.
             let snapColors = snapVisuals && !draggingSeek
@@ -1745,7 +1850,12 @@ final class NexLyricsRenderer: NSObject, MTKViewDelegate {
                     blockBlur[i].snap(targetBlur)
                 } else {
                     blockOpacity[i].step(target: targetOpacity, response: transitionResponse, dampingRatio: transitionDamping, dt: dt)
-                    blockBlur[i].step(target: targetBlur, response: transitionResponse, dampingRatio: transitionDamping, dt: dt)
+                    blockBlur[i].step(
+                        target: targetBlur,
+                        response: highlightLeaving ? 0.2 : transitionResponse,
+                        dampingRatio: transitionDamping,
+                        dt: dt
+                    )
                 }
                 if draggingSeek {
                     if targetMix > 0.5 {
@@ -1755,6 +1865,10 @@ final class NexLyricsRenderer: NSObject, MTKViewDelegate {
                     } else if activeMix[i].value > 0.001 {
                         activeMix[i].step(target: 0, response: transitionResponse, dampingRatio: transitionDamping, dt: dt)
                     }
+                } else if highlightLeaving, activeMix[i].value > 0.001 {
+                    // Scroll moved on: run the (already completed) highlight
+                    // out quickly so the line blurs as it leaves.
+                    activeMix[i].step(target: 0, response: 0.18, dampingRatio: transitionDamping, dt: dt)
                 } else if targetMix <= 0, activeMix[i].value > 0.001 {
                     // The outgoing line drops its highlight immediately
                     // instead of fading back to the normal colour.
@@ -1763,6 +1877,22 @@ final class NexLyricsRenderer: NSObject, MTKViewDelegate {
                     activeMix[i].step(target: targetMix, response: transitionResponse, dampingRatio: transitionDamping, dt: dt)
                 }
             }
+            // Rush the outgoing line's remaining sweep to its end: starts
+            // `nexLyricsSweepRushLead` before the early scroll moves on, and
+            // continues over the same 0.18 s as the quick highlight fade.
+            // Lines with per-character glow/scale emphasis keep their own
+            // sweep timing and don't rush ahead of the scroll.
+            let hasEmphasis = block.mainRows.contains { row in
+                row.range.contains { layout.quads[$0].emphasis != nil }
+            }
+            let rushLead = isFocused && rushAheadIndex > i && !hasEmphasis
+            if dt <= 0 || snapVisuals {
+                sweepRush[i] = 0
+            } else if rushLead || (!isFocused && (highlightLeaving || sweepRush[i] > 0)) {
+                sweepRush[i] = min(1, sweepRush[i] + dt / 0.18)
+            } else if isFocused {
+                sweepRush[i] = 0
+            }
         }
 
         pass.colorAttachments[0].loadAction = .clear
@@ -1770,7 +1900,7 @@ final class NexLyricsRenderer: NSObject, MTKViewDelegate {
         pass.colorAttachments[0].clearColor = MTLClearColor(red: 0, green: 0, blue: 0, alpha: 0)
         guard let encoder = commandBuffer.makeRenderCommandEncoder(descriptor: pass) else { return }
         encoder.setRenderPipelineState(pipeline)
-        let fadeTop: Float = 0.09
+        let fadeTop: Float = max(0.09, topFadeFraction)
         let fadeBottom: Float = 0.86
         // Glyph textures may be rasterised at an earlier scale while a resize
         // is in flight; sweep and glow distances convert through this ratio.
@@ -1800,7 +1930,7 @@ final class NexLyricsRenderer: NSObject, MTKViewDelegate {
                 let block = layout.blocks[i]
                 let scroll = Float(lineScroll[i].value)
                 let blockScale = Float(lineScale[i].value)
-                let anchorY = block.anchorY + blockShift(i) + scroll
+                let anchorY = block.anchorY + blockShift(i) + scroll + reflowShift(i)
                 let isDuet = block.lineIndex >= 0 && block.lineIndex < lines.count && lines[block.lineIndex].isDuet
                 let lineAnchorX = isDuet ? layout.width - layout.sidePad : layout.sidePad
                 let baseX = layout.sidePad - padX
@@ -1876,38 +2006,35 @@ final class NexLyricsRenderer: NSObject, MTKViewDelegate {
             let opacity = Float(blockOpacity[i].value)
             let blurPx = Float(max(0, blockBlur[i].value))
             let inactiveWeight = layout.timed ? max(0, 1 - mix) : 1
-            let transOpacity = Float(0.78) * (opacity * inactiveWeight + mix)
-            let transBlur = blurPx * 0.65 * inactiveWeight
+            // Translations stay dim (0.42) on every line, including the
+            // active one; only the main lyric carries the highlight.
+            let transOpacity: Float = 0.42
+            // Blur follows distance only (not the highlight state), so a
+            // translation does not sharpen/brighten when its line lights up
+            // and blur/gray out again when it leaves.
+            let transBlur = blurPx * 0.65
             let transLod = transBlur > 0.5 ? log2(max(1, transBlur * 0.85)) : 0
             let mainLod = blurPx > 0.5 ? log2(max(1, blurPx * 0.85)) : 0
 
-            for qi in block.transRange {
-                let quad = layout.quads[qi]
-                let frame = lineFrame(quad, block: block, index: i, scroll: scroll, scale: blockScale, layout: layout)
-                if frame.y + frame.w < -margin || frame.y > viewportH + margin { continue }
-                drawQuad(quad, frame: frame, mode: 1, opacity: transOpacity, lod: transLod, sigma: transBlur, sweep: SIMD4(0, 0, 0, 0), transform: SIMD4<Float>(1, 0, 1, 0), emphasis: SIMD4<Float>(0, 0, 0, 0), viewportW: viewportW, viewportH: viewportH, fadeTop: fadeTop, fadeBottom: fadeBottom, encoder: encoder)
+            if showTranslations {
+                for qi in block.transRange {
+                    let quad = layout.quads[qi]
+                    let frame = lineFrame(quad, block: block, index: i, scroll: scroll, scale: blockScale, layout: layout)
+                    if frame.y + frame.w < -margin || frame.y > viewportH + margin { continue }
+                    drawQuad(quad, frame: frame, mode: 1, opacity: transOpacity, lod: transLod, sigma: transBlur, sweep: SIMD4(0, 0, 0, 0), transform: SIMD4<Float>(1, 0, 1, 0), emphasis: SIMD4<Float>(0, 0, 0, 0), viewportW: viewportW, viewportH: viewportH, fadeTop: fadeTop, fadeBottom: fadeBottom, encoder: encoder)
+                }
             }
             // Background vocals belong to the active line only (AMLL's
             // `bgWrapperActive`): they slide/scale in and fade over 0.3s, then
             // are hidden and their layout height is released.
             if bgFade > 0.005 {
                 let bgSubOpacity = Float(0.43) * bgFade
-                for qi in block.bgSubRange {
-                    let quad = layout.quads[qi]
-                    let frame = bgLineFrame(quad, block: block, index: i, scroll: scroll, scale: blockScale, layout: layout, progress: bgFade)
-                    if frame.y + frame.w < -margin || frame.y > viewportH + margin { continue }
-                    drawQuad(quad, frame: frame, mode: 1, opacity: bgSubOpacity, lod: transLod, sigma: transBlur, sweep: SIMD4(0, 0, 0, 0), transform: SIMD4<Float>(1, 0, 1, 0), emphasis: SIMD4<Float>(0, 0, 0, 0), viewportW: viewportW, viewportH: viewportH, fadeTop: fadeTop, fadeBottom: fadeBottom, encoder: encoder)
-                }
-                if mix <= 0.005 {
-                    // Fading out after its line stopped being active: draw the
-                    // background main line dimly while bgAlpha fades to zero.
-                    for row in block.bgRows {
-                        for qi in row.range {
-                            let quad = layout.quads[qi]
-                            let frame = bgLineFrame(quad, block: block, index: i, scroll: scroll, scale: blockScale, layout: layout, progress: bgFade)
-                            if frame.y + frame.w < -margin || frame.y > viewportH + margin { continue }
-                            drawQuad(quad, frame: frame, mode: 1, opacity: bgFade * 0.58, lod: mainLod, sigma: blurPx, sweep: SIMD4(0, 0, 0, 0), transform: SIMD4<Float>(1, 0, 1, 0), emphasis: SIMD4<Float>(0, 0, 0, 0), viewportW: viewportW, viewportH: viewportH, fadeTop: fadeTop, fadeBottom: fadeBottom, encoder: encoder)
-                        }
+                if showTranslations {
+                    for qi in block.bgSubRange {
+                        let quad = layout.quads[qi]
+                        let frame = bgLineFrame(quad, block: block, index: i, scroll: scroll, scale: blockScale, layout: layout, progress: bgFade)
+                        if frame.y + frame.w < -margin || frame.y > viewportH + margin { continue }
+                        drawQuad(quad, frame: frame, mode: 1, opacity: bgSubOpacity, lod: transLod, sigma: transBlur, sweep: SIMD4(0, 0, 0, 0), transform: SIMD4<Float>(1, 0, 1, 0), emphasis: SIMD4<Float>(0, 0, 0, 0), viewportW: viewportW, viewportH: viewportH, fadeTop: fadeTop, fadeBottom: fadeBottom, encoder: encoder)
                     }
                 }
             }
@@ -1931,43 +2058,60 @@ final class NexLyricsRenderer: NSObject, MTKViewDelegate {
         if layout.timed {
             for i in layout.blocks.indices {
                 let mix = Float(min(1, max(0, activeMix[i].value)))
-                guard mix > 0.005 else { continue }
                 let block = layout.blocks[i]
+                let bgFade = Float(min(1, max(0, bgAlpha[i].value)))
+                let bgWordTimed = i < lines.count && !(lines[i].background?.words.isEmpty ?? true)
+                let hasBg = i < lines.count && lines[i].background != nil && !block.bgRows.isEmpty && bgFade > 0.005
+                guard mix > 0.005 || hasBg else { continue }
                 let scroll = Float(lineScroll[i].value)
                 let blockScale = Float(lineScale[i].value)
-                // Lines with word-level timings sweep word by word; plain LRC
-                // lines have no word timings and are highlighted as a whole.
-                let wordTimed = i < lines.count && !lines[i].words.isEmpty
-                for row in block.mainRows {
-                    guard row.range.lowerBound < row.range.upperBound else { continue }
-                    let fill: (Float, Float) = wordTimed
-                        ? rowFillState(layout.quads, row: row, time: time, featherLayout: featherLayout)
-                        : (layout.width, 0)
-                    for qi in row.range {
-                        let quad = layout.quads[qi]
-                        let frame = lineFrame(quad, block: block, index: i, scroll: scroll, scale: blockScale, layout: layout)
-                        if frame.y + frame.w < -160 || frame.y > viewportH + 160 { continue }
-                        let localFill = quad.padTex + (fill.0 - quad.layoutStartX) * texPerLayout
-                        let anim = quadAnimation(quad, time: time, scale: layout.scale)
-                        let emphasisRadius = Float(min(0.12, (quad.emphasis?.blur ?? 0) * 0.12)) * mainFontPointSize * layout.scale
-                        drawQuad(quad, frame: frame, mode: 0, opacity: mix, lod: 0, sigma: 0, sweep: SIMD4(localFill, featherPx, glowRadiusPx, fill.1 * mix), transform: SIMD4<Float>(anim.scale, anim.lift, anim.scale, anim.offsetX), emphasis: SIMD4<Float>(emphasisRadius, anim.glowAlpha, i == activeIndex ? hdrHeadroom : 0, 0), viewportW: viewportW, viewportH: viewportH, fadeTop: fadeTop, fadeBottom: fadeBottom, encoder: encoder)
+                let rush = Float(min(1, max(0, i < sweepRush.count ? sweepRush[i] : 0)))
+                let rushEased = rush * rush * (3 - 2 * rush)
+                // While the remaining words are rushed out before the scroll,
+                // fast-forward the sweep clock to the end of the last word so
+                // they still light up in word order (time-driven).
+                var sweepTime = time
+                if rushEased > 0, i < lines.count {
+                    let lineEnd = lines[i].words.last?.end ?? lines[i].end ?? lines[i].start ?? time
+                    let target = max(time, lineEnd - 0.1 + 0.001)
+                    sweepTime = time + (target - time) * Double(rushEased)
+                }
+                if mix > 0.005 {
+                    // Lines with word-level timings sweep word by word; plain LRC
+                    // lines have no word timings and are highlighted as a whole.
+                    let wordTimed = i < lines.count && !lines[i].words.isEmpty
+                    for row in block.mainRows {
+                        guard row.range.lowerBound < row.range.upperBound else { continue }
+                        let fill: (Float, Float) = wordTimed
+                            ? rowFillState(layout.quads, row: row, time: sweepTime, featherLayout: featherLayout)
+                            : (layout.width, 0)
+                        for qi in row.range {
+                            let quad = layout.quads[qi]
+                            let frame = lineFrame(quad, block: block, index: i, scroll: scroll, scale: blockScale, layout: layout)
+                            if frame.y + frame.w < -160 || frame.y > viewportH + 160 { continue }
+                            let localFill = quad.padTex + (fill.0 - quad.layoutStartX) * texPerLayout
+                            let anim = quadAnimation(quad, time: sweepTime, scale: layout.scale)
+                            let emphasisRadius = Float(min(0.12, (quad.emphasis?.blur ?? 0) * 0.12)) * mainFontPointSize * layout.scale
+                            drawQuad(quad, frame: frame, mode: 0, opacity: mix, lod: 0, sigma: 0, sweep: SIMD4(localFill, featherPx, glowRadiusPx, fill.1 * mix), transform: SIMD4<Float>(anim.scale, anim.lift, anim.scale, anim.offsetX), emphasis: SIMD4<Float>(emphasisRadius, anim.glowAlpha, (i == activeIndex || i == scrollIndex) ? hdrHeadroom : 0, 0), viewportW: viewportW, viewportH: viewportH, fadeTop: fadeTop, fadeBottom: fadeBottom, encoder: encoder)
+                        }
                     }
                 }
-                if i < lines.count, let bg = lines[i].background, !block.bgRows.isEmpty {
-                    let bgFade = Float(min(1, max(0, bgAlpha[i].value)))
-                    guard bgFade > 0.005 else { continue }
-                    let bgWordTimed = !bg.words.isEmpty
+                if hasBg {
+                    // Background vocal lines always use the same sweep shader
+                    // (word-by-word sweep) so their colour depends only on the
+                    // lyric time, not on whether the line is currently active.
+                    let bgMainOpacity = bgFade * 0.58
                     for row in block.bgRows {
                         guard row.range.lowerBound < row.range.upperBound else { continue }
                         let fill: (Float, Float) = bgWordTimed
-                            ? rowFillState(layout.quads, row: row, time: time, featherLayout: featherLayout)
+                            ? rowFillState(layout.quads, row: row, time: sweepTime, featherLayout: featherLayout)
                             : (layout.width, 0)
                         for qi in row.range {
                             let quad = layout.quads[qi]
                             let frame = bgLineFrame(quad, block: block, index: i, scroll: scroll, scale: blockScale, layout: layout, progress: bgFade)
                             if frame.y + frame.w < -160 || frame.y > viewportH + 160 { continue }
                             let localFill = quad.padTex + (fill.0 - quad.layoutStartX) * texPerLayout
-                            drawQuad(quad, frame: frame, mode: 0, opacity: bgFade * 0.58, lod: 0, sigma: 0, sweep: SIMD4(localFill, featherPx, glowRadiusPx, fill.1 * mix), transform: SIMD4<Float>(1, 0, 1, 0), emphasis: SIMD4<Float>(0, 0, 0, 0), viewportW: viewportW, viewportH: viewportH, fadeTop: fadeTop, fadeBottom: fadeBottom, encoder: encoder)
+                            drawQuad(quad, frame: frame, mode: 0, opacity: bgMainOpacity, lod: 0, sigma: 0, sweep: SIMD4(localFill, featherPx, glowRadiusPx, fill.1), transform: SIMD4<Float>(1, 0, 1, 0), emphasis: SIMD4<Float>(0, 0, 0, 0), viewportW: viewportW, viewportH: viewportH, fadeTop: fadeTop, fadeBottom: fadeBottom, encoder: encoder)
                         }
                     }
                 }
@@ -1983,7 +2127,7 @@ final class NexLyricsRenderer: NSObject, MTKViewDelegate {
         let isDuet = block.lineIndex >= 0 && block.lineIndex < lines.count && lines[block.lineIndex].isDuet
         let anchorX = isDuet ? layout.width - layout.sidePad : layout.sidePad
         let shift = blockShift(index)
-        let anchorY = block.anchorY + shift + scroll
+        let anchorY = block.anchorY + shift + scroll + reflowShift(index)
         let x = anchorX + (quad.x - anchorX) * scale
         let y = anchorY + (quad.y - block.anchorY) * scale
         return SIMD4<Float>(x, y, quad.w * scale, quad.h * scale)
@@ -2000,7 +2144,7 @@ final class NexLyricsRenderer: NSObject, MTKViewDelegate {
         let isDuet = block.lineIndex >= 0 && block.lineIndex < lines.count && lines[block.lineIndex].isDuet
         let lineAnchorX = isDuet ? layout.width - layout.sidePad : layout.sidePad
         let shift = blockShift(index)
-        let blockAnchorScreenY = block.anchorY + shift + scroll
+        let blockAnchorScreenY = block.anchorY + shift + scroll + reflowShift(index)
         let originLayoutY = block.bgIsFirst ? block.bgTopY + block.bgGroupHeight : block.bgTopY
         let originScreenY = blockAnchorScreenY + (originLayoutY - block.anchorY) * scale
         let hiddenOffset = (block.bgIsFirst ? block.bgGroupHeight : -block.bgGroupHeight) * scale
@@ -2086,9 +2230,9 @@ final class NexLyricsRenderer: NSObject, MTKViewDelegate {
         encoder.drawPrimitives(type: .triangleStrip, vertexStart: 0, vertexCount: 4)
     }
 
-    private func rebuildLayout(width: Float, height: Float, scale: Float, sidePad: Float, activeIndex: Int, time: Double, expandedBackgroundLine: Int? = nil) {
+    private func rebuildLayout(width: Float, height: Float, scale: Float, sidePad: Float, activeIndex: Int, time: Double, expandedBackgroundLine: Int? = nil, scrollIndex: Int = -1) {
         let builder = NexLayoutBuilder(device: device, width: width, scale: scale, sidePad: sidePad, supersample: texSupersample, cache: glyphCache)
-        let built = builder.build(lines: lines, expandedBackgroundLine: expandedBackgroundLine)
+        let built = builder.build(lines: lines, expandedBackgroundLine: expandedBackgroundLine, showTranslations: showTranslations)
         let previous = layout
         let canPreserve = !resetLayoutMotion
             && previous != nil
@@ -2097,11 +2241,14 @@ final class NexLyricsRenderer: NSObject, MTKViewDelegate {
             && lineScroll.count == built.blocks.count
             && lineScale.count == built.blocks.count
             && activeMix.count == built.blocks.count
+            && sweepRush.count == built.blocks.count
             && bgAlpha.count == built.blocks.count
             && blockOpacity.count == built.blocks.count
             && blockBlur.count == built.blocks.count
             && hoverAlpha.count == built.blocks.count
+        let translationsChanged = layoutShowTranslations != showTranslations
         layout = built
+        layoutShowTranslations = showTranslations
         resetLayoutMotion = false
         if canPreserve, let previous {
             if previous.expandedBackgroundLine != built.expandedBackgroundLine {
@@ -2121,6 +2268,33 @@ final class NexLyricsRenderer: NSObject, MTKViewDelegate {
                 }
                 return
             }
+            if translationsChanged {
+                // Showing/hiding translations changes every block's flow
+                // height. Shift all scroll springs by the focused line's
+                // anchor delta so that line stays put, then give every line
+                // the residual offset that puts it back at its old position:
+                // the springs decay that offset to zero, sliding the list
+                // smoothly into its new heights.
+                let count = min(previous.blocks.count, built.blocks.count)
+                let focus = (built.timed && scrollIndex >= 0 && scrollIndex < count) ? scrollIndex : activeIndex
+                if built.timed, focus >= 0, focus < count {
+                    let delta = Double(previous.blocks[focus].anchorY - built.blocks[focus].anchorY)
+                    for i in lineScroll.indices {
+                        lineScroll[i].shift(by: delta)
+                    }
+                    lastScrollTarget += delta
+                    if reflowOffset.count != built.blocks.count {
+                        reflowOffset = Array(repeating: NexMetalSpring(), count: built.blocks.count)
+                    }
+                    for i in built.blocks.indices {
+                        let residual = i < count
+                            ? Double(previous.blocks[i].anchorY - built.blocks[i].anchorY) - delta
+                            : 0
+                        reflowOffset[i].snap(residual)
+                    }
+                }
+                return
+            }
             // A window resize changes the wrap and anchors; carry the running
             // springs along by the active line's anchor delta so the lyrics
             // stay where they are instead of snapping and bouncing.
@@ -2136,11 +2310,13 @@ final class NexLyricsRenderer: NSObject, MTKViewDelegate {
             return
         }
         activeMix = Array(repeating: NexMetalSpring(), count: built.blocks.count)
+        reflowOffset = Array(repeating: NexMetalSpring(), count: built.blocks.count)
+        sweepRush = Array(repeating: 0, count: built.blocks.count)
         bgAlpha = Array(repeating: NexMetalSpring(), count: built.blocks.count)
         blockOpacity = Array(repeating: NexMetalSpring(), count: built.blocks.count)
         blockBlur = Array(repeating: NexMetalSpring(), count: built.blocks.count)
         hoverAlpha = Array(repeating: NexMetalSpring(), count: built.blocks.count)
-        let targetY = height * 0.40
+        let targetY = focalY(for: height)
         let initialScroll: Double
         if built.timed, activeIndex >= 0, activeIndex < built.blocks.count {
             initialScroll = Double(targetY - (built.blocks[activeIndex].anchorY + blockShift(activeIndex)))
@@ -2460,7 +2636,7 @@ private final class NexLayoutBuilder {
         }
     }
 
-    func build(lines: [NexLyricLine], expandedBackgroundLine: Int?) -> NexLyricsLayout {
+    func build(lines: [NexLyricLine], expandedBackgroundLine: Int?, showTranslations: Bool = true) -> NexLyricsLayout {
         let timed = lines.first?.start != nil
         let contentWidth = max(40, CGFloat(width) - sidePad * 2)
         // Apple Music / AMLL duet layout: when any line is a duet line, left
@@ -2499,13 +2675,15 @@ private final class NexLayoutBuilder {
             let mainHeight: CGFloat = mainDrafts.isEmpty ? 0 : CGFloat(mainDrafts.count) * mainRowHeight + CGFloat(max(0, mainDrafts.count - 1)) * rowGap
 
             var subDrafts: [RowDraft] = []
-            if let translation = line.translation, !translation.isEmpty {
-                let tokens = nexMetalJoinTokens(translation).map { NexMetalToken(text: $0, start: 0, end: 0, emphasis: nil) }
-                subDrafts += wrap(tokens: tokens, style: .translation, spaceWidth: transSpace, maxWidth: lineMaxWidth)
-            }
-            if let romanization = line.romanization, !romanization.isEmpty {
-                let tokens = nexMetalJoinTokens(romanization).map { NexMetalToken(text: $0, start: 0, end: 0, emphasis: nil) }
-                subDrafts += wrap(tokens: tokens, style: .translation, spaceWidth: transSpace, maxWidth: lineMaxWidth)
+            if showTranslations {
+                if let translation = line.translation, !translation.isEmpty {
+                    let tokens = nexMetalJoinTokens(translation).map { NexMetalToken(text: $0, start: 0, end: 0, emphasis: nil) }
+                    subDrafts += wrap(tokens: tokens, style: .translation, spaceWidth: transSpace, maxWidth: lineMaxWidth)
+                }
+                if let romanization = line.romanization, !romanization.isEmpty {
+                    let tokens = nexMetalJoinTokens(romanization).map { NexMetalToken(text: $0, start: 0, end: 0, emphasis: nil) }
+                    subDrafts += wrap(tokens: tokens, style: .translation, spaceWidth: transSpace, maxWidth: lineMaxWidth)
+                }
             }
             let subHeight: CGFloat = subDrafts.isEmpty ? 0 : transGap + CGFloat(subDrafts.count) * transRowHeight + CGFloat(max(0, subDrafts.count - 1)) * rowGap
 
@@ -2525,7 +2703,7 @@ private final class NexLayoutBuilder {
             let bgDrafts = bgTokens.isEmpty ? [] : wrap(tokens: bgTokens, style: .background, spaceWidth: bgSpace, maxWidth: lineMaxWidth)
             let bgHeight: CGFloat = bgDrafts.isEmpty ? 0 : CGFloat(bgDrafts.count) * bgRowHeight + CGFloat(max(0, bgDrafts.count - 1)) * rowGap
             var bgSubDrafts: [RowDraft] = []
-            if let bg = line.background {
+            if showTranslations, let bg = line.background {
                 if let translation = bg.translation, !translation.isEmpty {
                     let tokens = nexMetalJoinTokens(translation).map { NexMetalToken(text: $0, start: 0, end: 0, emphasis: nil) }
                     bgSubDrafts += wrap(tokens: tokens, style: .backgroundSub, spaceWidth: bgSubSpace, maxWidth: lineMaxWidth)
@@ -2857,11 +3035,32 @@ private final class NexTransparentMTKView: MTKView {
     }
 
     override func mouseEntered(with event: NSEvent) {
-        (delegate as? NexLyricsRenderer)?.updateHover(point: convert(event.locationInWindow, from: nil))
+        updateHover(for: event)
     }
 
     override func mouseMoved(with event: NSEvent) {
-        (delegate as? NexLyricsRenderer)?.updateHover(point: convert(event.locationInWindow, from: nil))
+        updateHover(for: event)
+    }
+
+    /// The tracking area still reports the pointer while it is over SwiftUI
+    /// controls layered above the lyrics (e.g. the top-right toggles), so
+    /// only forward hover when the lyrics view is the hit view under the
+    /// cursor; otherwise clear it so the lyrics behind don't react.
+    private func updateHover(for event: NSEvent) {
+        guard let renderer = delegate as? NexLyricsRenderer else { return }
+        guard isPointerOverSelf(event) else {
+            renderer.updateHover(point: nil)
+            return
+        }
+        renderer.updateHover(point: convert(event.locationInWindow, from: nil))
+    }
+
+    private func isPointerOverSelf(_ event: NSEvent) -> Bool {
+        guard let window, let root = window.contentView else { return true }
+        let windowPoint = event.locationInWindow
+        let superPoint = root.superview?.convert(windowPoint, from: nil) ?? windowPoint
+        guard let hit = root.hitTest(superPoint) else { return false }
+        return hit === self || hit.isDescendant(of: self)
     }
 
     override func mouseExited(with event: NSEvent) {
@@ -2889,8 +3088,111 @@ private final class NexTransparentMTKView: MTKView {
     }
 }
 
+/// Hosts the Metal lyrics view. When `fixedHeight` is set the MTKView keeps
+/// that height (top-aligned) while this container clips it to its animated
+/// bounds, so resizing the container (e.g. collapsing the bottom controls in
+/// the compact layout) never changes the drawable size or relayouts the
+/// lyrics; it just reveals or hides the bottom part.
+final class NexLyricsClipView: NSView {
+    let metalView: MTKView
+    private let maskLayer = CAGradientLayer()
+    private let fadeHeight: CGFloat = 56
+    private let topFadeHeight: CGFloat = 44
+    var fixedHeight: CGFloat? {
+        didSet {
+            guard fixedHeight != oldValue else { return }
+            needsLayout = true
+        }
+    }
+
+    init(metalView: MTKView) {
+        self.metalView = metalView
+        super.init(frame: .zero)
+        wantsLayer = true
+        layer?.masksToBounds = true
+        addSubview(metalView)
+        // Mask layer geometry is unflipped (y = 0 at the bottom): clear at
+        // the clip edge fading up to opaque over `fadeHeight`.
+        maskLayer.isGeometryFlipped = false
+        maskLayer.startPoint = CGPoint(x: 0.5, y: 0)
+        maskLayer.endPoint = CGPoint(x: 0.5, y: 1)
+        maskLayer.colors = [
+            NSColor.clear.cgColor,
+            NSColor.black.cgColor,
+            NSColor.black.cgColor
+        ]
+    }
+
+    required init?(coder: NSCoder) { fatalError() }
+
+    override var isFlipped: Bool { true }
+
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        needsLayout = true
+    }
+
+    override func layout() {
+        super.layout()
+        let height = fixedHeight ?? bounds.height
+        metalView.frame = CGRect(x: 0, y: 0, width: bounds.width, height: height)
+        updateMask()
+    }
+
+    /// Real layer mask on the Metal layer: fades the lyrics out at the top
+    /// edge always, and at the bottom edge while the container is shorter
+    /// than the Metal view (bottom controls shown) instead of cutting the
+    /// lines off hard.
+    private func updateMask() {
+        guard let fixedHeight, bounds.height > 1 else {
+            metalView.layer?.mask = nil
+            return
+        }
+        let h = bounds.height
+        let clipped = fixedHeight - h > 0.5
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        // The visible part sits at the top of the Metal view; in the Metal
+        // layer's (unflipped) coordinates that's the upper `bounds.height`.
+        maskLayer.frame = CGRect(x: 0, y: fixedHeight - h, width: bounds.width, height: h)
+        let topStart = max(0, 1 - topFadeHeight / h)
+        if clipped, h > fadeHeight + 1 {
+            maskLayer.colors = [
+                NSColor.clear.cgColor,
+                NSColor.black.cgColor,
+                NSColor.black.cgColor,
+                NSColor.clear.cgColor
+            ]
+            maskLayer.locations = [
+                0,
+                NSNumber(value: Double(fadeHeight / h)),
+                NSNumber(value: Double(topStart)),
+                1
+            ]
+        } else {
+            maskLayer.colors = [
+                NSColor.black.cgColor,
+                NSColor.black.cgColor,
+                NSColor.clear.cgColor
+            ]
+            maskLayer.locations = [0, NSNumber(value: Double(topStart)), 1]
+        }
+        CATransaction.commit()
+        metalView.layer?.mask = maskLayer
+    }
+}
+
 struct NexMetalLyricsView: NSViewRepresentable {
     @ObservedObject var model: NexContentModel
+    var showTranslations: Bool = true
+    var onUserScroll: ((Double) -> Void)? = nil
+    /// When set, the Metal view keeps this height while the container clips
+    /// it to the layout bounds (see `NexLyricsClipView`).
+    var fixedHeight: CGFloat? = nil
+    /// Fraction of the full window height above the lyrics view (compact
+    /// header row), used to keep the active line at 40% of the window.
+    var topInsetFraction: CGFloat = 0
+    var topFadeFraction: CGFloat = 0.09
     let onSeek: (Double) -> Void
 
     final class Coordinator {
@@ -2919,9 +3221,11 @@ struct NexMetalLyricsView: NSViewRepresentable {
 
     func makeCoordinator() -> Coordinator { Coordinator() }
 
-    func makeNSView(context: Context) -> MTKView {
+    func makeNSView(context: Context) -> NexLyricsClipView {
         let view = NexTransparentMTKView(frame: .zero, device: MTLCreateSystemDefaultDevice())
-        guard let device = view.device else { return view }
+        let container = NexLyricsClipView(metalView: view)
+        container.fixedHeight = fixedHeight
+        guard let device = view.device else { return container }
         view.colorPixelFormat = nexLyricsPixelFormat
         view.clearColor = MTLClearColor(red: 0, green: 0, blue: 0, alpha: 0)
         view.layer?.isOpaque = false
@@ -2933,6 +3237,10 @@ struct NexMetalLyricsView: NSViewRepresentable {
         let renderer = NexLyricsRenderer(view: view, device: device)
         renderer.apply(model)
         renderer.onSeek = onSeek
+        renderer.onUserScroll = onUserScroll
+        renderer.showTranslations = showTranslations
+        renderer.topFadeFraction = Float(topFadeFraction)
+        renderer.topInsetFraction = Float(topInsetFraction)
         context.coordinator.renderer = renderer
         context.coordinator.view = view
         view.delegate = renderer
@@ -2944,16 +3252,23 @@ struct NexMetalLyricsView: NSViewRepresentable {
             guard let view else { return }
             coordinator?.ensureDisplayLink(for: view)
         }
-        return view
+        return container
     }
 
-    func updateNSView(_ nsView: MTKView, context: Context) {
+    func updateNSView(_ nsView: NexLyricsClipView, context: Context) {
+        if nsView.fixedHeight != fixedHeight {
+            nsView.fixedHeight = fixedHeight
+        }
         context.coordinator.renderer?.apply(model)
         context.coordinator.renderer?.onSeek = onSeek
-        context.coordinator.ensureDisplayLink(for: nsView)
+        context.coordinator.renderer?.onUserScroll = onUserScroll
+        context.coordinator.renderer?.showTranslations = showTranslations
+        context.coordinator.renderer?.topFadeFraction = Float(topFadeFraction)
+        context.coordinator.renderer?.topInsetFraction = Float(topInsetFraction)
+        context.coordinator.ensureDisplayLink(for: nsView.metalView)
     }
 
-    func dismantleNSView(_ nsView: MTKView, coordinator: Coordinator) {
+    func dismantleNSView(_ nsView: NexLyricsClipView, coordinator: Coordinator) {
         coordinator.displayLink?.invalidate()
         coordinator.displayLink = nil
     }

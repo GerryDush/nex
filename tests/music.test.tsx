@@ -156,9 +156,17 @@ test("other platforms keep the NSH-drawn sidebar and player", async () => {
   });
   await app.waitFor("id:music-track-0", { timeout: 20000 });
   expect(app.texts()).toContain("First Song");
-  await app.press("id:music-track-0");
-  await app.waitFor("id:music-now-title", { timeout: 10000 });
+
+  // The title bar's search button opens the music search panel; searching
+  // for a song and pressing Return plays it.
+  await app.press("id:music-search");
+  await app.waitFor("id:music-search-panel", { timeout: 5000 });
+  await app.type("id:music-search-input", "first");
+  await app.waitUntil(() => app.texts().includes("First Song"), { timeout: 5000 });
+  await app.submit("id:music-search-input");
   await app.waitUntil(() => app.audio().some((c) => c.command === "open" && c.src === "/music/one.mp3"), { timeout: 5000 });
+  await app.waitUntil(() => app.shows("id:music-search-panel") === false, { timeout: 5000 });
+  await app.waitFor("id:music-now-title", { timeout: 10000 });
 
   // Play/pause toggles the player.
   await app.press("id:music-play");
@@ -171,8 +179,6 @@ test("other platforms keep the NSH-drawn sidebar and player", async () => {
   await app.waitUntil(() => app.audio().some((c) => c.command === "open" && c.src === "/music/two.mp3"), { timeout: 5000 });
   await app.waitUntil(() => app.texts().includes("Second Song"), { timeout: 5000 });
 
-  await app.type("id:music-search", "first");
-  await app.waitUntil(() => app.shows("id:music-track-0"), { timeout: 5000 });
   app.dispose();
 });
 

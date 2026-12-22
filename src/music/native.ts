@@ -84,6 +84,7 @@ export const NativeMusicSidebar = nativeComponent<NativeMusicSidebarProps, Nativ
 );
 
 export type NativeMusicContentProps = {
+  sidebarOpen: boolean;
   dark: boolean;
   windowBackground: boolean;
   theme: NativeMusicTheme;
@@ -92,10 +93,11 @@ export type NativeMusicContentProps = {
 export type NativeMusicContentEvents = {
   toast: NativeMusicToast;
   nowPlaying: NativeMusicNowPlaying;
+  searchOpen: boolean;
 };
 
-const contentProps = ["dark", "windowBackground", "theme"] as const;
-const contentEvents = ["toast", "nowPlaying"] as const;
+const contentProps = ["sidebarOpen", "dark", "windowBackground", "theme"] as const;
+const contentEvents = ["toast", "nowPlaying", "searchOpen"] as const;
 
 /** The macOS SwiftUI music content: Discover/Songs/Albums/Artists, the
  * floating glass player bar and the expanded Now Playing view. */
@@ -110,6 +112,15 @@ export const NativeMusicContent = nativeComponent<NativeMusicContentProps, Nativ
 /** The macOS SwiftUI full-window Now Playing overlay. */
 export const NativeMusicNowPlaying = nativeComponent<NativeMusicContentProps, NativeMusicContentEvents>(
   "nex/music-nowplaying",
+  {
+    props: [...contentProps],
+    events: [...contentEvents],
+  },
+);
+
+/** The macOS SwiftUI full-window music search overlay (mask, field and panel). */
+export const NativeMusicSearch = nativeComponent<NativeMusicContentProps, NativeMusicContentEvents>(
+  "nex/music-search",
   {
     props: [...contentProps],
     events: [...contentEvents],

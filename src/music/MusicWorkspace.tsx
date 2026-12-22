@@ -7,12 +7,16 @@
 import { computed, platform, View } from "nsh";
 import { Toasts } from "../overlays/Notices";
 import { color, glassBackdrop, glassGround, glassOn } from "../ui";
+import { appearance } from "../state/appearance";
 import { musicSidebarOpen, windowFocused } from "../state/ui";
+import { applyNowPlaying, applySearchOpen, applyToast, macNowPlayingVisible, macSearchMounted } from "./macShell";
 import { MusicContent } from "./MusicContent";
 import { MusicNowPlayingOverlay } from "./MusicNowPlaying";
+import { MusicSearchOverlay } from "./MusicSearch";
 import { MusicSidebar } from "./MusicSidebar";
 import { MusicTitleBar } from "./MusicTitleBar";
-import { macNowPlayingVisible } from "./macShell";
+import { NativeMusicSearch, nativeContentTheme } from "./native";
+import { musicSearchOpen } from "./search";
 
 export function MusicWorkspace(props: { onShowPane: (pane: number) => void }) {
   // On macOS the SwiftUI title bar and content draw the native window
@@ -31,9 +35,9 @@ export function MusicWorkspace(props: { onShowPane: (pane: number) => void }) {
       style={themeGround && glassOn() ? glassGround(color("chrome"), windowFocused()) : undefined}
       macos={{ backdrop: themeGround && glassOn() ? glassBackdrop() : undefined }}
     >
-      {/* Always mounted: the width slides between 260 and 0 so hiding the
+      {/* Always mounted: the width slides between 220 and 0 so hiding the
           sidebar animates instead of popping. */}
-      <View testID="music-sidebar-slot" class="h-full overflow-hidden" style={{ width: musicSidebarOpen() ? 260 : 0 }}>
+      <View testID="music-sidebar-slot" class="h-full overflow-hidden" style={{ width: musicSidebarOpen() ? 220 : 0 }}>
         <MusicSidebar />
       </View>
       {platform.os === "macos" ? (
@@ -56,6 +60,20 @@ export function MusicWorkspace(props: { onShowPane: (pane: number) => void }) {
           <MusicNowPlayingOverlay />
         </View>
       ) : null}
+      {platform.os === "macos" && macSearchMounted() ? (
+        <NativeMusicSearch
+          testID="music-search-overlay"
+          class="absolute top-0 left-0 right-0 bottom-0"
+          sidebarOpen={musicSidebarOpen()}
+          dark={appearance() === "dark"}
+          windowBackground={true}
+          theme={nativeContentTheme()}
+          onToast={applyToast}
+          onNowPlaying={applyNowPlaying}
+          onSearchOpen={applySearchOpen}
+        />
+      ) : null}
+      {platform.os !== "macos" && musicSearchOpen() ? <MusicSearchOverlay /> : null}
       <Toasts onShowPane={props.onShowPane} />
     </View>
   );
